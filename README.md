@@ -45,7 +45,7 @@
 > - **A microphone noise filter** (RNNoise) that takes keyboard clicks, fans and hiss out of your voice: Settings → Audio → Noise filter.
 > - **Uploads to your own server**, so share links keep working while your PC is off and play as an embed in Discord. The server is in [`server/`](server/README.md).
 >
-> On Arch, build it with `cd packaging/arch && makepkg -si`. The packages below install the original.
+> On Arch, download the package from [Releases](https://github.com/kiveremazagyalatt-blip/Vice/releases/tag/linux), or build it with `cd packaging/arch && makepkg -si`. The packages below install the original.
 
 ## Install
 

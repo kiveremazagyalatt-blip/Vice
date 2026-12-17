@@ -1,0 +1,79 @@
+name: linux-package
+
+# Builds the Arch package of this fork and puts it on the Releases page, so
+# installing it takes a download instead of a build.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: linux-package
+  cancel-in-progress: true
+
+jobs:
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install the build tools
+        run: >
+          pacman -Syu --noconfirm --needed git github-cli
+          python-build python-installer python-setuptools python-wheel
+
+      - uses: actions/checkout@v4
+        with:
+          # The package's version counts the commits.
+          fetch-depth: 0
+
+      - name: Build the package
+        run: |
+          # makepkg refuses to run as root.
+          useradd -m builder
+          mkdir /out
+          chown -R builder: "$PWD" /out
+          git config --system --add safe.directory '*'
+          cd packaging/arch
+          runuser -u builder -- env PKGDEST=/out makepkg --nodeps --noconfirm
+          ls -l /out
+
+      # With every dependency, the way it goes on a real machine.
+      - name: Install it and start it
+        run: |
+          pacman -U --noconfirm /out/*.pkg.tar.zst
+          cd /
+          vice --help
+          python -c "import vice.share, vice.recorder as r; assert r.DENOISE_MODEL.is_file(); assert r._has_arnndn()"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vice-arch-package
+          path: /out/*.pkg.tar.zst
+
+      - name: Put it on the Releases page
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version="$(pacman -Q vice-clipper-blackhu | cut -d' ' -f2)"
+          # Always the same name, so the download address never changes.
+          cp /out/*.pkg.tar.zst /tmp/vice-linux.pkg.tar.zst
+          cat > /tmp/notes.md <<'NOTES'
+          Arch, EndeavourOS, Manjaro, CachyOS:
+
+          ```bash
+          curl -fLO https://github.com/REPO/releases/download/linux/vice-linux.pkg.tar.zst
+          sudo pacman -U vice-linux.pkg.tar.zst
+          systemctl --user daemon-reload
+          systemctl --user enable vice.service
+          systemctl --user restart vice.service
+          ```
+          NOTES
+          sed -i "s#REPO#$GH_REPO#" /tmp/notes.md
+          gh release delete linux --yes --cleanup-tag || true
+          gh release create linux /tmp/vice-linux.pkg.tar.zst --target "$GITHUB_SHA" \
+            --title "Vice for Linux $version" --notes-file /tmp/notes.md
