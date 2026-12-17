@@ -515,7 +515,7 @@ class ViceDaemon:
             if not path.name.startswith("Vice_Session_"):
                 url = self.share.add_clip(path, game=self._last_clip_game)
                 self._last_clip_game = None
-                click.echo(f"[Vice] Share URL:  {url}\n")
+                click.echo(f"[Vice] Share URL:  {url}\n" if url else "[Vice] Uploading to your clip server\n")
                 if self.key_ring is not None and self.cfg.overlay.keys_in_clips:
                     end = getattr(self.recorder, "last_save_signal_at", None) or time.monotonic()
                     asyncio.create_task(self._store_clip_keys(path, end))
@@ -1528,6 +1528,8 @@ class ViceDaemon:
         """How this machine should update, so the notice can say it exactly."""
         if in_vice_flatpak():
             return {"method": "flatpak", "command": f"flatpak update {VICE_FLATPAK_ID}"}
+        if _installed_from_fork():
+            return {"method": "script", "command": "cd Vice && git pull && cd packaging/arch && makepkg -fsi"}
         if _installed_via_aur():
             return {"method": "aur", "command": "yay -Syu vice-clipper"}
         if _installed_via_nix():
@@ -1857,7 +1859,8 @@ class ViceDaemon:
             slug = path.stem
             url  = self.share.add_clip(path, game=game, session=True)
             click.echo(f"[Vice] Session clip saved: {path}", err=True)
-            click.echo(f"[Vice] Share URL: {url}", err=True)
+            if url:
+                click.echo(f"[Vice] Share URL: {url}", err=True)
             # Persist the highlights that were collected during the session
             if self._session_highlights:
                 from .share import HIGHLIGHTS_DIR, _save_highlights
@@ -1983,6 +1986,22 @@ def _vice_command_path() -> Optional[Path]:
         return Path(exe).resolve()
     except OSError:
         return Path(exe)
+
+
+# What packaging/arch/PKGBUILD installs.
+FORK_PACKAGE = "vice-clipper-blackhu"
+
+
+def _installed_from_fork() -> bool:
+    """Whether this is the Arch package built from the fork's checkout."""
+    pacman = shutil.which("pacman")
+    if not pacman:
+        return False
+    try:
+        return subprocess.run([pacman, "-Qq", FORK_PACKAGE], capture_output=True).returncode == 0
+    except OSError as exc:
+        log.debug("Could not ask pacman about %s: %s", FORK_PACKAGE, exc)
+        return False
 
 
 def _installed_via_aur() -> bool:
@@ -2580,7 +2599,8 @@ def show_config() -> None:
     """Print the config file path and its contents."""
     click.echo(f"Config: {CONFIG_PATH}\n")
     if CONFIG_PATH.exists():
-        click.echo(CONFIG_PATH.read_text())
+        # People paste this into bug reports, and the token is a password.
+        click.echo(re.sub(r'(?m)^(upload_token = )"[^"]+"', r'\1"(hidden)"', CONFIG_PATH.read_text()))
     else:
         click.echo("(no config file yet, will be created on first `vice start`)")
 
@@ -2651,6 +2671,11 @@ def uninstall(yes: bool) -> None:
         click.echo("Vice is installed as a Flatpak.")
         click.echo(f"Run: flatpak uninstall {VICE_FLATPAK_ID}")
         click.echo("Add --delete-data to also remove its settings. Clips stay where they are.")
+        return
+
+    if _installed_from_fork():
+        click.echo("Vice is installed as an Arch package.")
+        click.echo(f"Run: sudo pacman -Rns {FORK_PACKAGE}")
         return
 
     if _installed_via_aur():

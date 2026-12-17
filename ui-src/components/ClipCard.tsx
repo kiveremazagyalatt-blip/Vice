@@ -6,6 +6,7 @@ import {clipTitle, type Clip} from '../lib/types';
 import {api} from '../lib/api';
 import {H264_SUPPORTED} from '../lib/env';
 import {clipNeedsProxy, playbackUrl} from '../lib/playback';
+import {uploadProgress} from '../lib/share';
 import {t} from '../lib/i18n';
 import {IconChevronDown} from './Icons';
 import {InlineRename} from './InlineRename';
@@ -158,6 +159,16 @@ export function ClipCard({
           {broken ? (
             <span className="clip-badge clip-badge-broken" title={clip.unreadable_reason}>
               {t('card.unreadable')}
+            </span>
+          ) : null}
+          {clip.upload?.state === 'working' ? (
+            <span className="clip-badge" role="status">
+              {uploadProgress(clip.upload)}
+            </span>
+          ) : null}
+          {clip.upload?.state === 'error' ? (
+            <span className="clip-badge clip-badge-broken" title={clip.upload.error}>
+              {t('upload.failed')}
             </span>
           ) : null}
           {isNew ? <span className="clip-badge clip-badge-new">{t('common.new')}</span> : null}

@@ -1,0 +1,16 @@
+name: vice-clips
+
+services:
+  clipserver:
+    build: .
+    container_name: vice-clips
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Only nginx on this machine can reach it.
+      - "127.0.0.1:${LISTEN_PORT:-8790}:8080"
+    volumes:
+      - clips:/data
+
+volumes:
+  clips:

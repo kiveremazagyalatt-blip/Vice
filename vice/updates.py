@@ -22,8 +22,10 @@ from .runtime import actual_home_dir
 
 log = logging.getLogger("vice.updates")
 
-RELEASES_URL = "https://api.github.com/repos/splitshotz/Vice/releases/latest"
-RELEASE_PAGE = "https://github.com/splitshotz/Vice/releases/latest"
+# This fork's own releases. Following splitshotz/Vice here would offer people
+# an update that takes the clip server upload and the noise filter away.
+RELEASES_URL = "https://api.github.com/repos/kiveremazagyalatt-blip/Vice/releases/latest"
+RELEASE_PAGE = "https://github.com/kiveremazagyalatt-blip/Vice/releases/latest"
 CACHE_PATH = actual_home_dir() / ".local" / "share" / "vice" / "update.json"
 
 # One check a day. The unauthenticated GitHub limit is 60/hour per IP, so

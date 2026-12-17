@@ -1,6 +1,6 @@
 import {api} from './api';
 import {copyToClipboard} from './clipboard';
-import type {Clip} from './types';
+import type {Clip, ClipUpload} from './types';
 import type {StatusEvent} from '../state/store';
 import {t} from './i18n';
 
@@ -17,6 +17,10 @@ export async function copyShareLink(
   notify: (event: Omit<StatusEvent, 'id'>) => void,
   onManualCopy: (url: string) => void,
 ): Promise<void> {
+  if (clip.upload) {
+    await copyUploadedLink(clip, notify, onManualCopy);
+    return;
+  }
   if (!clip.share_url) {
     notify({
       kind: 'error',
@@ -40,6 +44,33 @@ export async function copyShareLink(
     });
   } else {
     notify({kind: 'info', title: t('card.shareLinkCopied'), tone: 'accent', holdMs: 3000});
+  }
+}
+
+/** The link on the user's own server, uploading the clip first if it has to. */
+async function copyUploadedLink(
+  clip: Clip,
+  notify: (event: Omit<StatusEvent, 'id'>) => void,
+  onManualCopy: (url: string) => void,
+): Promise<void> {
+  if (!clip.share_url || clip.upload?.state === 'working') {
+    notify({kind: 'info', title: t('upload.uploading'), tone: 'neutral', holdMs: 3000});
+  }
+  try {
+    const {share_url: url, copied} = await api.uploadClip(clip.slug);
+    if (!copied && !(await copyToClipboard(url))) {
+      onManualCopy(url);
+      return;
+    }
+    notify({kind: 'info', title: t('card.shareLinkCopied'), tone: 'accent', holdMs: 3000});
+  } catch (err) {
+    notify({
+      kind: 'error',
+      title: t('upload.failed'),
+      detail: (err as Error).message,
+      tone: 'error',
+      holdMs: 9000,
+    });
   }
 }
 
@@ -77,6 +108,12 @@ export async function shareClip(
       holdMs: 7000,
     });
   }
+}
+
+/** What an upload in progress says. It has no percentage until bytes move. */
+export function uploadProgress(upload: ClipUpload): string {
+  const percent = Math.round((upload.progress ?? 0) * 100);
+  return percent ? t('upload.percent', {percent}) : t('upload.preparing');
 }
 
 /** The Share button's tooltip, which also has to say that right-click exists. */

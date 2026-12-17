@@ -158,8 +158,9 @@ export function useClipActions(shown?: readonly Clip[]): {actions: ClipActions; 
             {id: 'game', label: t('card.setGame'), onSelect: () => setTagging(menuClip)},
             {
               id: 'copy-link',
-              label: menuClip.share_url ? t('card.copyShareLink') : t('card.noShareLink'),
-              disabled: !menuClip.share_url,
+              label:
+                menuClip.share_url || menuClip.upload ? t('card.copyShareLink') : t('card.noShareLink'),
+              disabled: !menuClip.share_url && !menuClip.upload,
               onSelect: () => copyLink(menuClip),
             },
             {id: 'copy-file', label: t('card.copyVideoShort'), onSelect: () => copyFile(menuClip)},

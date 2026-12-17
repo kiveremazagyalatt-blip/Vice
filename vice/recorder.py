@@ -18,6 +18,7 @@ Environment detection
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -38,10 +39,15 @@ from typing import Callable, List, Optional
 from . import active_window
 from .config import Config
 from .media import get_duration as _get_duration
-from .media import probe_media_detailed
+from .media import communicate_with_timeout, probe_media_detailed
 from .runtime import host_argv, in_vice_flatpak, recover_wayland_display, resolve_path
 
 log = logging.getLogger("vice.recorder")
+
+# RNNoise weights for the microphone noise filter: the "leavened-quisling"
+# model from github.com/GregorR/rnnoise-models, which its author states is not
+# subject to copyright. Trained on voices (laughter included) in general noise.
+DENOISE_MODEL = Path(__file__).parent / "data" / "denoise.rnnn"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Environment helpers
@@ -1150,13 +1156,56 @@ def _mic_mono(rc) -> bool:
     return bool(getattr(rc, "microphone_mono", False)) and _captures_microphone(rc)
 
 
+# Noise filter strengths: how much of RNNoise's output replaces the raw
+# microphone. Below 1.0 some room tone stays in, which hides the artefacts a
+# full-strength filter leaves on a bad microphone.
+DENOISE_MIX = {"low": 0.6, "medium": 0.85, "high": 1.0}
+
+
+def _mic_denoise(rc) -> str:
+    """The microphone noise filter's strength, or "" when it is off."""
+    level = str(getattr(rc, "microphone_denoise", "") or "off").strip().lower()
+    return level if level in DENOISE_MIX and _captures_microphone(rc) else ""
+
+
+@lru_cache(maxsize=1)
+def _has_arnndn() -> bool:
+    """Whether this ffmpeg was built with the RNNoise filter."""
+    _, text = _run_command_capture(["ffmpeg", "-hide_banner", "-h", "filter=arnndn"])
+    return "Filter arnndn" in text
+
+
+def _filter_path(path: Path) -> str:
+    """*path* as an option value inside an ffmpeg filter graph, which unescapes
+    twice: once for the graph and once for the filter's own options."""
+    option = re.sub(r"([\\':])", r"\\\1", str(path))
+    return re.sub(r"([\\'\[\],;])", r"\\\1", option)
+
+
+def _denoise_filter(level: str) -> str:
+    """The filter chain that cleans up the microphone, or "" for no level.
+
+    RNNoise only understands 48 kHz, and was trained to keep voices, laughter
+    included, so it takes out keyboard clicks and fans that a plain noise gate
+    lets through while you talk. An ffmpeg without it gets the FFT denoiser,
+    which handles steady hiss but not clicks.
+    """
+    if level not in DENOISE_MIX:
+        return ""
+    chain = "aresample=48000,highpass=f=80"
+    if _has_arnndn() and DENOISE_MODEL.is_file():
+        return f"{chain},arnndn=m={_filter_path(DENOISE_MODEL)}:mix={DENOISE_MIX[level]:g}"
+    reduction = {"low": 10, "medium": 18, "high": 28}[level]
+    return f"{chain},afftdn=nr={reduction}:nf=-40"
+
+
 def _save_audio_pass_wanted(rc) -> bool:
     """Whether clips need a save-time audio pass. Off at the defaults so the
     recording pipeline stays byte-identical for everyone who never touches
     the sliders. Separate audio_tracks keep full control instead."""
     if getattr(rc, "audio_tracks", None):
         return False
-    if _mic_mono(rc):
+    if _mic_mono(rc) or _mic_denoise(rc):
         return True
     return abs(_desktop_volume(rc) - 1.0) > 0.01 or abs(_mic_volume(rc) - 1.0) > 0.01
 
@@ -1743,6 +1792,7 @@ class Recorder(ABC):
         self._session_path: Optional[Path] = None
         self._session_start: float = 0.0
         self._session_program = ""
+        self._session_rc = cfg.recording
         # Why the last clip failed, for the toast. A generic "check the log"
         # is no use to somebody whose clips are silently unreadable (#154).
         self.last_clip_error = ""
@@ -1829,6 +1879,9 @@ class Recorder(ABC):
             return None
 
         log.info("Starting session recording: %s", " ".join(cmd))
+        # How the tracks are laid out is decided now, so the pass when the
+        # session stops has to use these settings even if they change meanwhile.
+        self._session_rc = copy.deepcopy(self.cfg.recording)
         stderr_target = (
             asyncio.subprocess.PIPE
             if cmd and cmd[0] in {"wf-recorder", "ffmpeg"}
@@ -1897,6 +1950,12 @@ class Recorder(ABC):
             log.error("Session file not found after stop: %s (%s)", path, detail)
             return None
 
+        if program == "gpu-screen-recorder" and _mic_denoise(self._session_rc):
+            # RNNoise runs far faster than real time, so a tenth of the
+            # session's length is already generous.
+            timeout = max(120.0, (time.time() - self._session_start) / 10)
+            await _apply_volume_mix(path, self._session_rc, timeout)
+            await _apply_track_volumes(path, self._session_rc, timeout)
         if self.cfg.recording.apply_watermark:
             await _apply_watermark(path)
         log.info("Session clip saved: %s", path)
@@ -1954,7 +2013,9 @@ class Recorder(ABC):
             cmd += ["-c", _container(rc)]
         cmd += _gsr_codec_args(rc, extra)
         if not _gsr_has_any_flag(extra, "-a"):
-            cmd += _gsr_audio_args(rc, split_for_volume=False)
+            # A session only gets a save-time audio pass when the microphone has
+            # noise to filter out, and the filter needs the mic on its own.
+            cmd += _gsr_audio_args(rc, split_for_volume=bool(_mic_denoise(rc)))
 
         cmd += extra
         cmd += ["-o", str(out_path)]
@@ -2438,12 +2499,16 @@ _MIC_MONO_PAN = "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1"
 
 
 def _volume_mix_cmd(
-    path: Path, tmp: Path, streams: int, dv: float, mv: float, mic_mono: bool = False
+    path: Path, tmp: Path, streams: int, dv: float, mv: float, mic_mono: bool = False,
+    denoise: str = "",
 ) -> list[str]:
     ext = path.suffix.lstrip(".") or "mp4"
     audio_codec = ["-c:a", "libopus", "-b:a", "128k"] if ext == "mkv" else ["-c:a", "aac", "-b:a", "160k"]
     faststart = ["-movflags", "+faststart"] if ext == "mp4" else []
     mono = f"{_MIC_MONO_PAN}," if mic_mono else ""
+    if denoise:
+        # After the downmix, so a one-channel mic is cleaned as one signal.
+        mono += f"{_denoise_filter(denoise)},"
     if streams >= 2:
         filter_graph = (
             f"[0:a:0]volume={dv}[a0];[0:a:1]{mono}volume={mv}[a1];"
@@ -2463,9 +2528,9 @@ def _volume_mix_cmd(
     ]
 
 
-async def _apply_volume_mix(path: Path, rc) -> None:
-    """Balance desktop vs mic loudness and downmix the mic in-place. Video is
-    stream-copied, only audio re-encodes. Any failure leaves the clip
+async def _apply_volume_mix(path: Path, rc, timeout: float = 120) -> None:
+    """Balance desktop vs mic loudness, and downmix and denoise the mic, in
+    place. Video is stream-copied, only audio re-encodes. Any failure leaves the clip
     untouched."""
     if not _save_audio_pass_wanted(rc):
         return
@@ -2475,6 +2540,7 @@ async def _apply_volume_mix(path: Path, rc) -> None:
         return
     dv, mv = _desktop_volume(rc), _mic_volume(rc)
     mic_mono = _mic_mono(rc)
+    denoise = _mic_denoise(rc)
     streams = await _count_audio_streams(path)
     if streams == 0:
         return
@@ -2487,19 +2553,20 @@ async def _apply_volume_mix(path: Path, rc) -> None:
         # A lone desktop track must not be downmixed as if it were the mic.
         if _captures_desktop_audio(rc):
             mic_mono = False
+            denoise = ""
         else:
             dv = mv
 
     ext = path.suffix.lstrip(".") or "mp4"
     tmp = path.with_suffix(f".mix.{ext}")
-    cmd = _volume_mix_cmd(path, tmp, streams, dv, mv, mic_mono)
+    cmd = _volume_mix_cmd(path, tmp, streams, dv, mv, mic_mono, denoise)
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+        _, stderr = await communicate_with_timeout(proc, timeout=timeout)
         if proc.returncode != 0:
             log.warning("audio pass failed, keeping clip as recorded: %s", stderr.decode())
             tmp.unlink(missing_ok=True)
@@ -2559,15 +2626,26 @@ async def _audio_stream_codecs(path: Path) -> list[tuple[str, int]]:
 _AUDIO_ENCODERS = {"opus": "libopus", "aac": "aac", "mp3": "libmp3lame", "flac": "flac"}
 
 
+def _mic_track_indexes(layout: list[str], mixed: bool) -> set[int]:
+    """The separate tracks that carry nothing but microphones."""
+    return {
+        i for i, track in enumerate(layout)
+        if not (mixed and i == 0)
+        and all(_classify_gsr_source(p) == "input" for p in track.split("|") if p)
+    }
+
+
 def _track_volume_cmd(
     path: Path, tmp: Path, layout: list[str], mixed: bool,
-    volumes: list[float], codecs: list[tuple[str, int]],
+    volumes: list[float], codecs: list[tuple[str, int]], denoise: str = "",
 ) -> list[str]:
     """Re-level the separate tracks in place of the originals and, when the
     first track is the combined one, rebuild it from the re-levelled tracks
     so what players and Discord play is balanced too (#251). Video and any
-    untouched track are stream-copied."""
-    changed = [abs(v - 1.0) > 0.01 and not (mixed and i == 0)
+    untouched track are stream-copied. With *denoise* set, the microphone
+    tracks are cleaned up on the way."""
+    noisy = _mic_track_indexes(layout, mixed) if denoise else set()
+    changed = [(abs(v - 1.0) > 0.01 or i in noisy) and not (mixed and i == 0)
                for i, v in enumerate(volumes)]
     members: set[int] = set()
     if mixed and any(changed):
@@ -2589,7 +2667,8 @@ def _track_volume_cmd(
         stereo = f"[0:a:{i}]aformat=channel_layouts=stereo"
         if changed[i]:
             outs = f"asplit=2[v{i}][m{i}]" if i in members else ""
-            graph.append(f"{stereo},volume={volume:g}" + (f",{outs}" if outs else f"[v{i}]"))
+            clean = f",{_denoise_filter(denoise)}" if i in noisy else ""
+            graph.append(f"{stereo}{clean},volume={volume:g}" + (f",{outs}" if outs else f"[v{i}]"))
             labels[i] = f"v{i}"
         elif i in members:
             graph.append(f"{stereo}[m{i}]")
@@ -2615,16 +2694,19 @@ def _track_volume_cmd(
     return args + ["-y", str(tmp)]
 
 
-async def _apply_track_volumes(path: Path, rc) -> None:
-    """Apply the per-track volumes from Settings to a clip with separate
-    audio tracks, in place. Nothing runs at the defaults, and any failure,
+async def _apply_track_volumes(path: Path, rc, timeout: float = 120) -> None:
+    """Apply the per-track volumes and the microphone noise filter to a clip
+    with separate audio tracks, in place. Nothing runs at the defaults, and any failure,
     or a clip whose tracks no longer match the settings, keeps the clip as
     recorded."""
     layout, mixed = _separate_track_layout(rc)
     if not layout:
         return
     volumes = _track_volumes(rc, layout, mixed)
-    if all(abs(v - 1.0) <= 0.01 for v in volumes):
+    denoise = _mic_denoise(rc)
+    if denoise and not _mic_track_indexes(layout, mixed):
+        denoise = ""
+    if not denoise and all(abs(v - 1.0) <= 0.01 for v in volumes):
         return
     codecs = await _audio_stream_codecs(path)
     if len(codecs) != len(layout):
@@ -2633,14 +2715,14 @@ async def _apply_track_volumes(path: Path, rc) -> None:
         return
     ext = path.suffix.lstrip(".") or "mp4"
     tmp = path.with_suffix(f".levels.{ext}")
-    cmd = _track_volume_cmd(path, tmp, layout, mixed, volumes, codecs)
+    cmd = _track_volume_cmd(path, tmp, layout, mixed, volumes, codecs, denoise)
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+        _, stderr = await communicate_with_timeout(proc, timeout=timeout)
     except asyncio.TimeoutError:
         log.warning("Track volume pass timed out, keeping %s as recorded", path.name)
         tmp.unlink(missing_ok=True)

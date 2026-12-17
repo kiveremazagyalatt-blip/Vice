@@ -16,9 +16,9 @@ from pathlib import Path
 from vice import editor, keys, playlists, updates
 
 try:
-    from vice import share
+    from vice import share, uploads
 except ModuleNotFoundError:  # aiohttp missing: the share tests skip themselves
-    share = None
+    share = uploads = None
 
 ROOT = Path(tempfile.mkdtemp(prefix="vice-tests-"))
 atexit.register(shutil.rmtree, ROOT, ignore_errors=True)
@@ -43,6 +43,7 @@ SHARE_REDIRECTS = {
 
 if share is not None:
     REDIRECTS.update({(share, name): path for name, path in SHARE_REDIRECTS.items()})
+    REDIRECTS[(uploads, "UPLOADS_PATH")] = ROOT / "uploads.json"
 
 for (module, name), path in REDIRECTS.items():
     setattr(module, name, path)

@@ -2,6 +2,7 @@ import {useEffect, useRef, useState} from 'react';
 
 import {api} from '../lib/api';
 import {formatBytes, formatDuration} from '../lib/format';
+import {uploadProgress} from '../lib/share';
 import {clipTitle, type Clip} from '../lib/types';
 import {Modal} from './Modal';
 import {t} from '../lib/i18n';
@@ -30,6 +31,7 @@ export function ShareModal({
   onCopyLink,
   onCopyFile,
   onNewLink,
+  onRemoveUpload,
 }: {
   clip: Clip | null;
   onClose: () => void;
@@ -38,6 +40,8 @@ export function ShareModal({
   onCopyFile: (clip: Clip) => void;
   /** Replaces the share link, which stops the old one working (#213). */
   onNewLink: (clip: Clip) => void;
+  /** Takes the clip off the user's own server and keeps it here. */
+  onRemoveUpload: (clip: Clip) => void;
 }) {
   // Taking a link back cannot be undone, so the button asks once.
   const [confirmNew, setConfirmNew] = useState(false);
@@ -99,6 +103,11 @@ export function ShareModal({
             <span className="share-label">
               {link ? (shown.share_is_public ? t('viewer.publicAccess') : t('viewer.localAccess')) : null}
             </span>
+            {link && shown.upload ? (
+              <button type="button" className="btn btn-quiet btn-sm" onClick={() => onRemoveUpload(shown)}>
+                {t('upload.remove')}
+              </button>
+            ) : null}
             {link ? (
               <button
                 type="button"
@@ -122,9 +131,18 @@ export function ShareModal({
               <span className="mono">{link}</span>
               <span className="btn btn-sm">{t('viewer.copyLink')}</span>
             </button>
+          ) : shown.upload ? (
+            <button
+              type="button"
+              className="btn btn-sm share-copy-file"
+              disabled={shown.upload.state === 'working'}
+              onClick={() => onCopyLink(shown)}>
+              {shown.upload.state === 'working' ? uploadProgress(shown.upload) : t('upload.start')}
+            </button>
           ) : (
             <p className="share-nolink">{t('viewer.shareNoLink')}</p>
           )}
+          {shown.upload?.state === 'error' ? <p className="share-nolink">{shown.upload.error}</p> : null}
         </div>
 
         <div

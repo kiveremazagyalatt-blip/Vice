@@ -82,6 +82,17 @@ export const api = {
     );
     if (result?.ok === false) throw new Error(result.error);
   },
+  /**
+   * Upload the clip to the user's own server, unless the link it has is still
+   * good. Answers once the upload is done; `copied` means the daemon already
+   * put the link on the clipboard.
+   */
+  uploadClip: (slug: string) =>
+    post<{ok: boolean; share_url: string; copied: boolean}>(`/api/clips/${enc(slug)}/upload`),
+  removeUpload: (slug: string) =>
+    request<{ok: boolean}>(`/api/clips/${enc(slug)}/upload`, {method: 'DELETE'}),
+  testUpload: (url: string, token: string) =>
+    post<{ok: boolean; clips: number; used_bytes: number}>('/api/upload/test', {url, token}),
   /** Replaces the clip's share link; the old one stops working. */
   newShareLink: (slug: string) =>
     post<{ok?: boolean; share_url: string}>(`/api/clips/${enc(slug)}/share-link`),

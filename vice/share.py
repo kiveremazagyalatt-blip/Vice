@@ -14,6 +14,8 @@ WebSocket event types (server → client):
   {"type": "export_done",  "job_id": "...", "path": "...", "clip": <clip_json>|null}
   {"type": "export_error", "job_id": "...", "error": "...", "canceled": bool}
   {"type": "editor_project_changed"}
+  {"type": "clip_upload",  "slug": "...", "upload": {...}, "share_url": "...", "share_is_public": bool}
+  {"type": "upload_finished", "slug": "...", "copied": bool, "error": "..."|null}
 """
 
 from __future__ import annotations
@@ -53,11 +55,13 @@ from .media import communicate_with_timeout, probe_media, probe_media_detailed
 from .playlists import (IMAGE_PREFIX, PlaylistStore, build_tag_index,
                         image_slug)
 from .recorder import (IMAGE_EXTS, KEEP_ALL_STREAMS, _available_encoders,
-                       _is_nvidia, filename_tag, list_display_options,
+                       _audio_stream_codecs, _is_nvidia, filename_tag, list_display_options,
                        list_gsr_audio_sources, next_image_path,
                        slugify_clip_name)
 from .config import discord_size
 from .runtime import actual_home_dir, load_user_systemd_env, resolve_path, session_launch_env
+from .uploads import (TOKEN_MASK, ClipHost, Prepared, UploadError, UploadManager, clip_title,
+                      copy_text, desktop_notify)
 
 log = logging.getLogger("vice.share")
 
@@ -873,6 +877,92 @@ async def _make_discord_copy(path: Path, duration: float,
         tmp.unlink(missing_ok=True)
 
 
+def _upload_encode_args(encoder: str, kbps: int) -> tuple[list[str], list[str]]:
+    """(arguments before -i, arguments after) to re-encode a clip for the web."""
+    fit = "scale=-2:min(1080\\,ih),pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    rate = ["-b:v", f"{kbps}k", "-maxrate", f"{round(kbps * 1.2)}k", "-bufsize", f"{kbps * 2}k"]
+    if encoder == "h264_vaapi":
+        return (["-vaapi_device", _VAAPI_RENDER_NODE],
+                ["-vf", f"{fit},format=nv12,hwupload", "-c:v", encoder, *rate])
+    preset = (["-preset", "p4", "-rc", "vbr"] if encoder == "h264_nvenc"
+              else ["-preset", "veryfast"])
+    return [], ["-vf", f"{fit},format=yuv420p", "-c:v", encoder, *preset, *rate]
+
+
+async def _make_upload_copy(path: Path, meta: dict, max_mb: int, mix_first: bool, tmp: Path) -> None:
+    """Write to *tmp* a version of *path* that browsers and Discord can play:
+    an H.264 and AAC MP4 under *max_mb*, with its index at the front.
+
+    Video that already qualifies is copied, which takes a second and loses
+    nothing. The rest is encoded on the GPU where there is one, at low
+    priority either way, because this usually runs while a game does.
+    """
+    max_bytes = max_mb * 1024 * 1024
+    duration = meta.get("duration", 0) or 0
+    audio = await _audio_stream_codecs(path)
+    if len(audio) > 1 and not mix_first:
+        # Browsers play one track, so separate ones have to be mixed down.
+        inputs = "".join(f"[0:a:{i}]aformat=channel_layouts=stereo[a{i}];" for i in range(len(audio)))
+        joined = "".join(f"[a{i}]" for i in range(len(audio)))
+        sound = ["-filter_complex", f"{inputs}{joined}amix=inputs={len(audio)}:normalize=0[a]",
+                 "-map", "[a]", "-c:a", "aac", "-b:a", "160k"]
+    elif audio and audio[0][0] == "aac":
+        sound = ["-map", "0:a:0", "-c:a", "copy"]
+    elif audio:
+        sound = ["-map", "0:a:0", "-c:a", "aac", "-b:a", "160k"]
+    else:
+        sound = []
+
+    attempts: list[tuple[list[str], list[str]]] = []
+    if meta.get("vcodec") == "h264" and path.stat().st_size <= max_bytes:
+        attempts.append(([], ["-c:v", "copy"]))
+    budget, _ = discord_bitrates(duration, 1, max_mb)
+    source = await _video_bitrate(path) or path.stat().st_size * 8 / max(duration, 1)
+    # H.264 needs more bits than HEVC or AV1 for the same picture, but past
+    # 40 Mbit/s nobody can see them and everybody has to download them.
+    kbps = round(min(budget, max(source / 1000 * 1.5, 8000), 40000))
+    for encoder in await asyncio.to_thread(_trim_encoder_candidates, "h264"):
+        attempts.append(_upload_encode_args(encoder, kbps))
+
+    why = ""
+    for pre, video in attempts:
+        cmd = ["nice", "-n", "15", "ffmpeg", "-hide_banner", "-loglevel", "error", *pre,
+               "-i", str(path), "-map", "0:v:0", *video, *sound,
+               "-movflags", "+faststart", "-f", "mp4", "-y", str(tmp)]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            _, stderr = await communicate_with_timeout(proc, timeout=1800)
+        except asyncio.TimeoutError:
+            why = "ffmpeg timed out"
+            continue
+        if proc.returncode != 0:
+            why = (stderr or b"").decode(errors="replace").strip()[:200]
+        elif tmp.stat().st_size > max_bytes:
+            why = f"it came out at {tmp.stat().st_size / 1048576:.0f} MB, over the {max_mb} MB limit"
+        else:
+            return
+        log.info("Upload copy of %s with %s failed: %s", path.name, video, why)
+    raise UploadError(f"Could not prepare the clip for upload: {why}")
+
+
+async def _make_upload_thumb(video: Path, duration: float, out: Path) -> Optional[Path]:
+    """The still Discord shows before anyone presses play. Larger than the
+    library's own thumbnail, which looks soft at the size Discord draws it."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{min(duration / 2, 0.75):.3f}", "-i", str(video), "-frames:v", "1",
+            "-vf", "scale=min(1280\\,iw):-2", "-q:v", "3", "-y", str(out),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        await communicate_with_timeout(proc, timeout=30)
+        if proc.returncode == 0 and out.stat().st_size > 0:
+            return out
+    except (asyncio.TimeoutError, OSError) as exc:
+        log.warning("Upload thumbnail of %s failed: %s", video.name, exc)
+    return None
+
+
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 def _local_ip() -> str:
@@ -1162,6 +1252,8 @@ class ShareServer:
         self._clip_games = _load_clip_games()
         self._share_tokens = _load_share_tokens()
         self._share_slugs = {token: slug for slug, token in self._share_tokens.items()}
+        self.uploads = UploadManager(cfg, self._prepare_upload, self._clips.get, self._upload_changed)
+        self._announcing: set[asyncio.Task] = set()
         self.editor_project = EditorProjectStore()
         self._exports = ExportManager(self.broadcast)
 
@@ -1236,6 +1328,9 @@ class ShareServer:
         r.add_post("/api/clips/{slug}/open",              self._api_open)
         r.add_post("/api/clips/{slug}/copy-file",         self._api_copy_file)
         r.add_post("/api/clips/{slug}/share-link",        self._api_new_share_link)
+        r.add_post("/api/clips/{slug}/upload",            self._api_upload)
+        r.add_delete("/api/clips/{slug}/upload",          self._api_upload_remove)
+        r.add_post("/api/upload/test",                    self._api_upload_test)
         r.add_get("/api/clips/{slug}/discord",            self._api_discord_copy)
         r.add_post("/api/clips/{slug}/frame",             self._api_save_frame)
         r.add_get("/api/clips/{slug}/audio/{index}",      self._audio_track)
@@ -1298,6 +1393,9 @@ class ShareServer:
             for clip in sorted(media, key=lambda p: p.stat().st_mtime):
                 self._clips[clip.stem] = clip
         self._ensure_share_tokens()
+        # An upload copy can be as big as the clip, and a crash leaves it here.
+        for leftover in PROXY_DIR.glob(".upload-*"):
+            shutil.rmtree(leftover, ignore_errors=True)
         self.rescan_images()
         # Both indexes in one call. backfill drops membership for anything not
         # in the set it is given, so handing it the clips alone would empty
@@ -1353,6 +1451,7 @@ class ShareServer:
 
         if self.cfg.sharing.cloudflare_tunnel:
             await self._start_tunnel(public_port)
+        self.uploads.empty_trash()
 
     async def _watch_matugen(self) -> None:
         """Follow matugen's output, so a new wallpaper recolours an open window."""
@@ -1378,6 +1477,9 @@ class ShareServer:
             matugen_task.cancel()
             await asyncio.gather(matugen_task, return_exceptions=True)
             self._matugen_task = None
+        uploads = getattr(self, "uploads", None)
+        if uploads:
+            await uploads.stop()
         self._proxy_stopping = True
         tasks = list(self._proxy_tasks)
         for task in tasks:
@@ -1431,6 +1533,12 @@ class ShareServer:
         if self._clip_games.get(slug) != old_game:
             self._save_clip_games()
         self._issue_share_token(slug)
+        self.uploads.replaced(slug)
+        if self.uploads.enabled and self.cfg.sharing.upload_auto and not session:
+            self.uploads.start(slug)  # now, so the card says so from the start
+            task = asyncio.create_task(self._auto_upload(slug))
+            self._announcing.add(task)
+            task.add_done_callback(self._announcing.discard)
         if (game and self.cfg.output.auto_playlist_by_game
                 and self.playlists.record_auto(game, slug)):
             asyncio.create_task(self._broadcast_playlists())
@@ -1495,6 +1603,11 @@ class ShareServer:
             _save_share_tokens(self._share_tokens)
 
     def share_url(self, slug: str) -> str:
+        """The clip's public link. Empty while it still has to be uploaded to
+        the user's own server: a tunnel link handed out in the meantime would
+        be exactly the kind that dies with this PC."""
+        if self.uploads.enabled:
+            return self.uploads.url(slug)
         base = self.public_base_url() or self.local_base_url() or ""
         token = self._share_tokens.get(slug) or self._issue_share_token(slug)
         return f"{base}/c/{token}"
@@ -1528,8 +1641,123 @@ class ShareServer:
         return {
             "type": "share_links_changed",
             "links": {slug: self.share_url(slug) for slug in self._clips},
-            "share_is_public": self.public_is_reachable(),
+            "share_is_public": self._share_is_public(),
         }
+
+    def _share_is_public(self) -> bool:
+        return self.uploads.enabled or self.public_is_reachable()
+
+    # ── uploads to the user's own server ──────────────────────────────────────
+
+    async def _prepare_upload(self, slug: str) -> Prepared:
+        path = self._clips[slug]
+        meta = await self._get_meta(slug, path)
+        if meta.get("unreadable"):
+            raise UploadError("This clip cannot be read, so it cannot be uploaded.")
+        PROXY_DIR.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix=".upload-", dir=PROXY_DIR))
+
+        def cleanup() -> None:
+            shutil.rmtree(work, ignore_errors=True)
+
+        try:
+            video = work / "clip.mp4"
+            rc, sh = self.cfg.recording, self.cfg.sharing
+            async with self._proxy_lock:
+                await _make_upload_copy(path, meta, sh.upload_max_mb,
+                                        rc.audio_tracks_mix_first, video)
+                duration = meta.get("duration", 0) or 0
+                thumb = await _make_upload_thumb(video, duration, work / "thumb.jpg")
+            made = await probe_media(video)
+            if not made:
+                raise UploadError("The copy made for upload does not play.")
+        except DiscordTooLarge as exc:
+            cleanup()
+            raise UploadError(str(exc)) from exc
+        except BaseException:
+            cleanup()
+            raise
+        game = self._clip_game(slug)
+        return Prepared(video, thumb, {
+            "title": clip_title(slug, game),
+            "game": game or "",
+            "width": made["width"], "height": made["height"],
+            "duration": round(made["duration"], 2),
+            "color": self._embed_color(),
+            "recorded": int(path.stat().st_mtime),
+        }, cleanup)
+
+    def _upload_changed(self, slug: str) -> None:
+        if slug in self._clips:
+            asyncio.create_task(self.broadcast({
+                "type": "clip_upload", "slug": slug,
+                "upload": self.uploads.state(slug),
+                "share_url": self.share_url(slug),
+                "share_is_public": self._share_is_public(),
+            }))
+
+    async def _auto_upload(self, slug: str) -> None:
+        """Upload a clip that was just saved and say how it went, since nobody
+        is looking at the window when that happens."""
+        error, copied = None, False
+        try:
+            url = await self.uploads.ensure(slug)
+            if self.cfg.sharing.upload_copy_link:
+                copied = await copy_text(url)
+            log.info("Clip link: %s", url)
+        except UploadError as exc:
+            error = str(exc)
+        # Deleted or renamed meanwhile, so there is nothing left to announce.
+        if slug not in self._clips:
+            return
+        await self.broadcast({"type": "upload_finished", "slug": slug,
+                              "copied": copied, "error": error})
+        if error:
+            await desktop_notify("Clip not uploaded", error)
+        else:
+            await desktop_notify("Clip uploaded", "The link is on your clipboard." if copied else url)
+
+    async def _api_upload(self, req: web.Request) -> web.Response:
+        """Upload the clip unless its link is already good, then answer with
+        the link. Waits for the whole upload."""
+        slug = req.match_info["slug"]
+        if slug not in self._clips:
+            raise web.HTTPNotFound()
+        try:
+            url = await self.uploads.ensure(slug)
+        except UploadError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=502)
+        # Copied from here when possible: a browser only lets a page write the
+        # clipboard right after a click, and that was a whole upload ago.
+        return web.json_response({"ok": True, "share_url": url, "copied": await copy_text(url)})
+
+    async def _api_upload_remove(self, req: web.Request) -> web.Response:
+        slug = req.match_info["slug"]
+        if slug not in self._clips:
+            raise web.HTTPNotFound()
+        try:
+            await self.uploads.remove(slug)
+        except (UploadError, ConnectionError) as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=502)
+        return web.json_response({"ok": True})
+
+    async def _api_upload_test(self, req: web.Request) -> web.Response:
+        """Try an address and token from the settings form before saving them."""
+        from .config import normalize_upload_url
+        body = await req.json()
+        url = normalize_upload_url(body.get("url"))
+        token = str(body.get("token") or "").strip()
+        if token == TOKEN_MASK:
+            token = self.cfg.sharing.upload_token
+        if not url or not token:
+            return web.json_response(
+                {"ok": False, "error": "Fill in the server address and the token first."}, status=400)
+        try:
+            info = await ClipHost(url, token).ping()
+        except (UploadError, ConnectionError) as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=502)
+        return web.json_response({"ok": True, "clips": info.get("clips"),
+                                  "used_bytes": info.get("used_bytes")})
 
     async def _broadcast_share_links(self) -> None:
         if self._clips:
@@ -1640,7 +1868,10 @@ class ShareServer:
             # Keep share links public, but serve media via local relative URLs
             # so the app UI never fetches video through an external tunnel.
             "share_url":  self.share_url(slug),
-            "share_is_public": self.public_is_reachable(),
+            "share_is_public": self._share_is_public(),
+            # Where the clip stands with the user's own server, or None when
+            # uploads are off and share_url is a tunnel link.
+            "upload":     self.uploads.state(slug),
             # Cache-bust media URLs by clip file identity: deleted clip numbers
             # get reused (Vice_Clip_5 can name a brand-new file), and a trim
             # rewrites the file under the same slug, without the version the
@@ -2060,6 +2291,7 @@ class ShareServer:
         if self._clip_games.pop(slug, None) is not None:
             self._save_clip_games()
         self._forget_share_token(slug)
+        self.uploads.deleted(slug)
         if self.playlists.on_clip_deleted(slug):
             await self._broadcast_playlists()
         if self.editor_project.on_clip_deleted(slug):
@@ -2207,6 +2439,7 @@ class ShareServer:
         _purge_slug_proxies(slug)
         _purge_clip_discord(path)
         self._meta.pop(slug, None)
+        self.uploads.edited(slug)
         asyncio.create_task(self._broadcast_clip(slug, path))
         return web.json_response({"ok": True, "slug": slug})
 
@@ -2231,6 +2464,7 @@ class ShareServer:
         wanted = game if self.cfg.output.auto_playlist_by_game else ""
         if self.playlists.set_auto(slug, wanted):
             await self._broadcast_playlists()
+        self.uploads.described(slug, {"title": clip_title(slug, game), "game": game})
         await self._broadcast_clip(slug, path)
         return web.json_response({"ok": True, "game": game or None})
 
@@ -2306,6 +2540,7 @@ class ShareServer:
             self._views[new_slug] = self._views.pop(slug)
             _save_views(self._views)
         self._move_share_token(slug, new_slug)
+        self.uploads.renamed(slug, new_slug, clip_title(new_slug, self._clip_game(new_slug)))
 
         # Tell the UI: old card gone, new card appears
         await self.broadcast({"type": "clip_deleted", "slug": slug})
@@ -2341,6 +2576,13 @@ class ShareServer:
         slug = req.match_info["slug"]
         if slug not in self._clips:
             raise web.HTTPNotFound()
+        if self.uploads.enabled:
+            try:
+                url = await self.uploads.new_link(slug)
+            except (UploadError, ConnectionError) as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=502)
+            await self._broadcast_share_links()
+            return web.json_response({"ok": True, "share_url": url})
         self._issue_share_token(slug)
         await self._broadcast_share_links()
         return web.json_response({"ok": True, "share_url": self.share_url(slug)})
@@ -2946,7 +3188,10 @@ class ShareServer:
 
     async def _api_get_config(self, _: web.Request) -> web.Response:
         from .config import load as load_cfg
-        return web.json_response(asdict(load_cfg()))
+        cfg = asdict(load_cfg())
+        if cfg["sharing"]["upload_token"]:
+            cfg["sharing"]["upload_token"] = TOKEN_MASK
+        return web.json_response(cfg)
 
     async def _api_get_displays(self, req: web.Request) -> web.Response:
         backend = (req.query.get("backend") or self.cfg.recording.backend or "auto").strip() or "auto"
@@ -2989,6 +3234,11 @@ class ShareServer:
                 elif k in base:
                     base[k] = v
             return base
+
+        sharing = body.get("sharing")
+        if isinstance(sharing, dict) and sharing.get("upload_token") == TOKEN_MASK:
+            # The form never saw the real token, so this means "unchanged".
+            del sharing["upload_token"]
 
         # Merge onto the persisted config so partial saves never depend on
         # transient in-memory rollback state.
@@ -3091,6 +3341,12 @@ class ShareServer:
         old_sharing.embed_color = new_sharing.embed_color = ""
         old_sharing.share_discord_file = new_sharing.share_discord_file = False
         old_sharing.discord_max_mb = new_sharing.discord_max_mb = DISCORD_MAX_MB
+        # The upload settings are read for each upload.
+        uploads_changed = False
+        for name in SharingConfig.__dataclass_fields__:
+            if name.startswith("upload_") and getattr(old_sharing, name) != getattr(new_sharing, name):
+                uploads_changed = True
+                setattr(old_sharing, name, getattr(new_sharing, name))
         restart_required = (
             old_sharing != new_sharing
             or old_cfg.recording.gsr_args != new_cfg.recording.gsr_args
@@ -3130,6 +3386,10 @@ class ShareServer:
         # folder's contents now, not after a restart.
         if image_dir_changed and not apply_error:
             self.rescan_images()
+        if uploads_changed and not apply_error:
+            for slug in self._clips:
+                self._upload_changed(slug)
+            self.uploads.empty_trash()
 
         if apply_error:
             return web.json_response({

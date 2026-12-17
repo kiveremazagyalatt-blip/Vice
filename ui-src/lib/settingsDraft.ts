@@ -35,6 +35,7 @@ export interface Draft {
   desktopSource: string;
   micSource: string;
   micMono: boolean;
+  micDenoise: string;
   desktopVolume: number;
   /** Percent per separate track, keyed by source id. Missing means 100. */
   audioTrackVolumes: Record<string, number>;
@@ -73,6 +74,13 @@ export interface Draft {
   cloudflareTunnel: boolean;
   shareDiscordFile: boolean;
   discordMaxMb: string;
+  uploadEnabled: boolean;
+  uploadUrl: string;
+  /** A saved token arrives masked, and the mask sent back keeps it. */
+  uploadToken: string;
+  uploadAuto: boolean;
+  uploadCopyLink: boolean;
+  uploadDeleteRemote: boolean;
 
   discordEnabled: boolean;
   discordGameIcons: boolean;
@@ -152,6 +160,7 @@ export function draftFromConfig(config: Config): Draft {
     desktopSource: str(r.gsr_audio_source, 'default_output'),
     micSource: str(r.microphone_source, 'default_input'),
     micMono: Boolean(r.microphone_mono),
+    micDenoise: str(r.microphone_denoise, 'off'),
     desktopVolume: Math.round(num(r.desktop_volume, 1) * 100),
     micVolume: Math.round(num(r.microphone_volume, 1) * 100),
     notifyVolume: Math.round(num(n.sound_volume, 1) * 100),
@@ -201,6 +210,12 @@ export function draftFromConfig(config: Config): Draft {
     cloudflareTunnel: s.cloudflare_tunnel !== false,
     shareDiscordFile: Boolean(s.share_discord_file),
     discordMaxMb: String(num(s.discord_max_mb, 20)),
+    uploadEnabled: Boolean(s.upload_enabled),
+    uploadUrl: str(s.upload_url, ''),
+    uploadToken: str(s.upload_token, ''),
+    uploadAuto: s.upload_auto !== false,
+    uploadCopyLink: s.upload_copy_link !== false,
+    uploadDeleteRemote: s.upload_delete_remote !== false,
 
     discordEnabled: Boolean(d.enabled),
     discordGameIcons: d.game_icons !== false,
@@ -262,6 +277,7 @@ export function patchFromDraft(draft: Draft): Record<string, Record<string, unkn
       capture_microphone: draft.captureMic,
       microphone_source: draft.micSource || 'default_input',
       microphone_mono: draft.micMono,
+      microphone_denoise: draft.micDenoise,
       desktop_volume: draft.desktopVolume / 100,
       microphone_volume: draft.micVolume / 100,
       wf_microphone_strategy: draft.wfMicStrategy,
@@ -294,6 +310,12 @@ export function patchFromDraft(draft: Draft): Record<string, Record<string, unkn
       cloudflare_tunnel: draft.cloudflareTunnel,
       share_discord_file: draft.shareDiscordFile,
       discord_max_mb: Number(draft.discordMaxMb),
+      upload_enabled: draft.uploadEnabled,
+      upload_url: draft.uploadUrl.trim(),
+      upload_token: draft.uploadToken.trim(),
+      upload_auto: draft.uploadAuto,
+      upload_copy_link: draft.uploadCopyLink,
+      upload_delete_remote: draft.uploadDeleteRemote,
     },
     // keys_x and keys_y are left out: they belong to the drag, and the
     // daemon writes them itself.

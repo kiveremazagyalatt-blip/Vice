@@ -40,6 +40,13 @@
 
 ---
 
+> **This is a modified version of [splitshotz/Vice](https://github.com/splitshotz/Vice)** (changed December 2026, based on 2.21.2, same GPL-3.0 license). It adds:
+>
+> - **A microphone noise filter** (RNNoise) that takes keyboard clicks, fans and hiss out of your voice: Settings → Audio → Noise filter.
+> - **Uploads to your own server**, so share links keep working while your PC is off and play as an embed in Discord. The server is in [`server/`](server/README.md).
+>
+> On Arch, build it with `cd packaging/arch && makepkg -si`. The packages below install the original.
+
 ## Install
 
 Find your system, then jump to its section.
@@ -238,6 +245,7 @@ container       = "mp4"   # mp4 | mkv (mkv is crash-safe; Discord embeds need mp
 capture_audio   = true
 capture_microphone = false
 microphone_source = "default_input" # default_input | device:name; which mic to capture
+microphone_denoise = "off" # off | low | medium | high; noise filter for the mic only
 gsr_audio_source = "default_output" # default_output | device:name | app:name | app-inverse:name
 audio_tracks    = []      # separate tracks instead of a mix, e.g. ["default_output", "default_input", "app:Discord"]
 audio_tracks_mix_first = false # also record a track 1 that mixes every source
@@ -267,6 +275,14 @@ port              = 8765  # local control UI (always 127.0.0.1)
 public_port       = 8766  # public share-only server (defaults to port + 1)
 cloudflare_tunnel = true
 base_url          = ""    # optional public origin override (reverse proxy / custom domain)
+upload_enabled    = false # upload clips to your own clip server (server/ folder)
+upload_url        = ""    # e.g. "https://clip.example.com"
+upload_token      = ""    # the server's UPLOAD_TOKEN
+upload_auto       = true  # upload as soon as a clip is saved; false waits for Share
+upload_copy_link  = true  # put the link on the clipboard after an automatic upload
+upload_delete_remote = true # deleting a clip in Vice deletes it from the server too
+upload_max_mb     = 95    # bigger clips are re-encoded to fit; Discord plays up to about 100 MB inline
+upload_limit_mbit = 0     # upload speed cap in Mbit/s, if uploads cause lag in games. 0 = none
 discord_max_mb    = 20    # size of a Discord copy: 20 (free), 50 (Nitro Basic) or 500 (Nitro)
 
 [discord]
@@ -292,6 +308,7 @@ Notes:
 
 - `recording.audio_tracks` records each listed source as its own audio track, in order. Browsers and Discord play only track 1; video editors see all of them. Tracks can be reordered from Settings → Recording. With mic capture on, the microphone is added as its own track. `audio_tracks_mix_first` adds an extra track 1 that mixes every source, so shared clips carry full audio. `container` and `audio_tracks` apply to the gpu-screen-recorder backend; wf-recorder/ffmpeg clips stay single-track MP4.
 - `recording.microphone_source` picks which microphone the mic toggle captures. `default_input` follows the system default; `device:<name>` pins a specific input without changing your system setting.
+- `recording.microphone_denoise` runs when a clip or session is saved, not while you play. It needs mic capture on and the gpu-screen-recorder backend, and records the microphone on its own track until then so desktop audio is never filtered.
 - `recording.gsr_args` supports environment/tilde expansion and a `{default_sink_monitor}` placeholder for desktop-audio capture.
 - With the gpu-screen-recorder backend, `recording.encoder` also accepts `h264_vulkan`, `hevc_vulkan`, and `av1_vulkan`. Auto uses an available Vulkan encoder when GSR reports none of its usual hardware codecs. Other systems keep GSR's normal selection. Vulkan encoding requires support from GSR, FFmpeg, and the GPU driver.
 

@@ -187,6 +187,15 @@ export function PlaybackProvider({children}: {children: ReactNode}) {
     [fail, say],
   );
 
+  const removeUpload = useCallback(
+    (clip: Clip) =>
+      void api
+        .removeUpload(clip.slug)
+        .then(() => say(t('upload.removed'), t('viewer.shareNewLinkDoneDetail')))
+        .catch(fail(t('upload.errRemove'))),
+    [fail, say],
+  );
+
   const value = useMemo<Playback>(
     () => ({openViewer, openTrim, openShare: setShareSlug}),
     [openViewer, openTrim],
@@ -221,6 +230,7 @@ export function PlaybackProvider({children}: {children: ReactNode}) {
         onCopyLink={copyLink}
         onCopyFile={copyDiscordFile}
         onNewLink={newShareLink}
+        onRemoveUpload={removeUpload}
       />
 
       <TrimModal

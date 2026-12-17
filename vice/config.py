@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 from dataclasses import dataclass, field, fields, asdict
@@ -127,6 +128,10 @@ class RecordingConfig:
     # only, which puts your voice in one ear (#146). Ignored when separate
     # audio_tracks are set, and needs capture_microphone on.
     microphone_mono: bool = False
+    # Noise filter for the microphone, applied when a clip or session is saved:
+    # "off" | "low" | "medium" | "high". Desktop audio is never touched. Needs
+    # capture_microphone on and the gpu-screen-recorder backend.
+    microphone_denoise: str = "off"
     # How to handle mic capture when wf-recorder cannot combine desktop + mic.
     # "prompt" | "backend_fallback" | "mic_only"
     wf_microphone_strategy: str = "prompt"
@@ -235,6 +240,28 @@ class SharingConfig:
     # Size cap of a Discord copy in MB: 20 is the free upload limit, 50 Nitro
     # Basic, 1000 Nitro (#308, #342).
     discord_max_mb: int = 20
+    # Upload clips to your own Vice clip server (the server/ folder of this
+    # repo) and share those links instead. They keep working while this PC is
+    # off, which a tunnel link does not.
+    upload_enabled: bool = False
+    # Where that server answers, e.g. "https://clip.example.com".
+    upload_url: str = ""
+    # The server's UPLOAD_TOKEN. Anyone who has it can upload and delete clips.
+    upload_token: str = ""
+    # Upload every new clip as soon as it is saved. Off uploads when you press
+    # Share. Session recordings always wait for Share, because they are long.
+    upload_auto: bool = True
+    # Put the link on the clipboard once an automatic upload finishes.
+    upload_copy_link: bool = True
+    # Deleting a clip in Vice also removes it from the server.
+    upload_delete_remote: bool = True
+    # Clips above this many MB are re-encoded to fit. Discord stops playing
+    # linked videos inline at about 100 MB, and Cloudflare's proxy refuses
+    # bigger uploads on its free plan.
+    upload_max_mb: int = 95
+    # Upload speed cap in Mbit/s, so a clip does not cause lag in a match.
+    # 0 = no cap.
+    upload_limit_mbit: float = 0.0
 
 
 @dataclass
@@ -529,7 +556,27 @@ def discord_size(value) -> int:
 
 
 def normalize_sharing(cfg: "Config") -> None:
-    cfg.sharing.discord_max_mb = discord_size(cfg.sharing.discord_max_mb)
+    sh = cfg.sharing
+    sh.discord_max_mb = discord_size(sh.discord_max_mb)
+    sh.upload_url = normalize_upload_url(sh.upload_url)
+    sh.upload_token = str(sh.upload_token or "").strip()
+    try:
+        sh.upload_max_mb = max(5, min(int(sh.upload_max_mb), 100_000))
+    except (TypeError, ValueError):
+        sh.upload_max_mb = 95
+    try:
+        sh.upload_limit_mbit = max(0.0, float(sh.upload_limit_mbit))
+    except (TypeError, ValueError):
+        sh.upload_limit_mbit = 0.0
+
+
+def normalize_upload_url(value) -> str:
+    """The clip server's origin, without a trailing slash. A bare host name is
+    taken as https, which is what a pasted domain means."""
+    url = str(value or "").strip().rstrip("/")
+    if url and "://" not in url:
+        url = f"https://{url}"
+    return url
 
 
 def normalize_notifications(cfg: "Config") -> None:
@@ -607,6 +654,12 @@ def clamp_recording_limits(cfg: Config) -> None:
             log.warning("recording.audio_track_volumes[%r]=%r is not a number, ignoring it",
                         source, volume)
     rc.audio_track_volumes = clean
+
+    denoise = str(getattr(rc, "microphone_denoise", "") or "off").strip().lower()
+    if denoise not in {"off", "low", "medium", "high"}:
+        log.warning("recording.microphone_denoise=%r is unknown, using off", denoise)
+        denoise = "off"
+    rc.microphone_denoise = denoise
 
     for name in ("desktop_volume", "microphone_volume"):
         try:
@@ -718,5 +771,10 @@ def save(cfg: Config) -> None:
             return {k: _drop_none(v) for k, v in d.items() if v is not None}
         return d
 
-    with CONFIG_PATH.open("wb") as fh:
+    # The clip server's token is in here, so nobody else on this machine gets
+    # to read it.
+    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        if cfg.sharing.upload_token:
+            os.fchmod(fh.fileno(), 0o600)
         tomli_w.dump(_drop_none(data), fh)

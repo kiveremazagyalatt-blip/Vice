@@ -393,6 +393,34 @@ function reduceWs(state: State, msg: WsMessage): State {
         }),
       };
 
+    case 'clip_upload':
+      return {
+        ...state,
+        clips: state.clips.map(clip =>
+          clip.slug === msg.slug
+            ? {
+                ...clip,
+                upload: msg.upload,
+                share_url: msg.share_url,
+                share_is_public: msg.share_is_public,
+              }
+            : clip,
+        ),
+      };
+
+    case 'upload_finished':
+      return withEvent(
+        state,
+        msg.error
+          ? {kind: 'error', title: t('upload.failed'), detail: msg.error, tone: 'error', holdMs: 9000}
+          : {
+              kind: 'info',
+              title: msg.copied ? t('upload.doneCopied') : t('upload.done'),
+              tone: 'accent',
+              holdMs: 5000,
+            },
+      );
+
     case 'session_start':
       return withEvent(
         {

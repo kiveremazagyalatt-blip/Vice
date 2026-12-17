@@ -27,9 +27,19 @@ export interface Clip {
   unreadable_reason: string;
   share_url: string;
   share_is_public: boolean;
+  /** Where the clip stands with the user's own server. Null while uploads are
+   * off; otherwise share_url is empty until the first upload finishes. */
+  upload?: ClipUpload | null;
   /** Already carries a content revision, so it can be used as a cache key. */
   video_url: string;
   thumb_url: string;
+}
+
+export interface ClipUpload {
+  state: 'none' | 'working' | 'done' | 'error';
+  /** 0 to 1. Stays 0 while the clip is being prepared. */
+  progress?: number;
+  error?: string;
 }
 
 /**
@@ -199,6 +209,14 @@ export type WsMessage =
   | {type: 'tunnel_url'; url: string}
   | {type: 'tunnel_error'; error?: string}
   | {type: 'share_links_changed'; links: Record<string, string>; share_is_public: boolean}
+  | {
+      type: 'clip_upload';
+      slug: string;
+      upload: ClipUpload | null;
+      share_url: string;
+      share_is_public: boolean;
+    }
+  | {type: 'upload_finished'; slug: string; copied: boolean; error: string | null}
   | {type: 'session_start'}
   | {type: 'session_stop'}
   | {type: 'session_highlight'; time?: number}

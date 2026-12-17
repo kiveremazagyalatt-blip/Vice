@@ -7,6 +7,7 @@ import {OverlayPortal} from '../components/OverlayPortal';
 import {usePlaylistDropTarget} from '../lib/clipDrag';
 import {api} from '../lib/api';
 import {copyToClipboard} from '../lib/clipboard';
+import {copyShareLink} from '../lib/share';
 import {formatBytes, formatDuration, relativeTime} from '../lib/format';
 import {gameCaptureBlocked} from '../lib/gameCapture';
 import {GsrSetup, needsGsrSetup} from '../components/GsrSetup';
@@ -55,6 +56,8 @@ export function Home() {
   const clipDuration = (config?.recording?.clip_duration as number | undefined) ?? 20;
   const captureAudio = config?.recording?.capture_audio !== false;
   const captureMic = Boolean(config?.recording?.capture_microphone);
+  const uploadHost = config?.sharing?.upload_enabled ? tunnelHost(String(config.sharing.upload_url ?? '')) : '';
+  const uploadAuto = config?.sharing?.upload_auto !== false;
   const tunnelOn = Boolean(config?.sharing?.cloudflare_tunnel);
   const gameCapture = Boolean(config?.recording?.window_capture);
   const gameCaptureBlock = gameCaptureBlocked(status);
@@ -260,6 +263,49 @@ export function Home() {
       </span>
     </button>
   );
+  // With a clip server of your own the tunnel is beside the point, so these two
+  // take the places of the tunnel's switch and its address.
+  const uploadTile = (
+    <Tile
+      label={t('upload.tile')}
+      detail={uploadAuto ? t('home.on') : t('home.off')}
+      on={uploadAuto}
+      busy={busy === 'upload'}
+      icon={<GlobeIcon />}
+      onToggle={() =>
+        void toggle(
+          'upload',
+          {sharing: {upload_auto: !uploadAuto}},
+          () =>
+            notify({
+              kind: 'info',
+              title: uploadAuto ? t('upload.autoOff') : t('upload.autoOn'),
+              tone: 'accent',
+              holdMs: 3500,
+            }),
+          t('settings.errSave'),
+        )
+      }
+    />
+  );
+  const newestLinkTile = (
+    <button
+      type="button"
+      className="tile tile-readout"
+      disabled={!recent.length}
+      aria-label={t('upload.copyNewest')}
+      title={t('upload.copyNewest')}
+      onClick={() => void copyShareLink(recent[0], notify, setManualCopy)}
+    >
+      <span className="tile-badge" aria-hidden="true">
+        <LinkIcon />
+      </span>
+      <span className="tile-text">
+        <b>{uploadHost}</b>
+        <span className="tile-mono">{t('upload.newest')}</span>
+      </span>
+    </button>
+  );
   const seeAll = () => {
     dispatch({type: 'setSearch', query: ''});
     dispatch({type: 'setView', view: 'clips', playlistId: null});
@@ -319,8 +365,8 @@ export function Home() {
         {gameCaptureTile}
         {micTile}
         {audioTile}
-        {linkTile}
-        {readoutTile}
+        {uploadHost ? uploadTile : linkTile}
+        {uploadHost ? newestLinkTile : readoutTile}
       </section>
       <aside className="home-library">
         {playlists.length > 0 ? (

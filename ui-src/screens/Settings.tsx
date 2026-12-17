@@ -3,7 +3,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {KineticTitle} from '../components/KineticTitle';
 import {api} from '../lib/api';
 import type {KeyOverlayState} from '../lib/types';
-import {formatLengthLong} from '../lib/format';
+import {formatBytes, formatLengthLong} from '../lib/format';
 import {availableLocales, currentLocale, setLocale, t, tNode} from '../lib/i18n';
 import {inputGroupFix} from '../lib/inputGroup';
 import {LOCALE_LABELS, type LocaleName} from '../locales';
@@ -92,6 +92,7 @@ export function Settings() {
   const [effects, setEffects] = useState<EffectsMode>('auto');
   const [, forceEffectsNote] = useState(0);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [testingUpload, setTestingUpload] = useState(false);
 
   const bodyRef = useRef<HTMLDivElement>(null);
   const update = useCallback(
@@ -300,6 +301,18 @@ export function Settings() {
     const next = draftFromConfig(config);
     setDraft(next);
     setBaseline(JSON.stringify(patchFromDraft(next)));
+  };
+
+  const testUpload = async () => {
+    setTestingUpload(true);
+    try {
+      const info = await api.testUpload(draft.uploadUrl, draft.uploadToken);
+      say(t('upload.testOk'), t('upload.testOkDetail', {clips: info.clips, size: formatBytes(info.used_bytes)}));
+    } catch (err) {
+      fail(t('upload.testFailed'), err);
+    } finally {
+      setTestingUpload(false);
+    }
   };
 
   const setEffectsMode = (mode: EffectsMode) => {
@@ -664,6 +677,23 @@ export function Settings() {
                   label={t('settings.micMono')}
                   checked={draft.micMono}
                   onChange={(micMono) => update({micMono})}
+                />
+              </Row>
+              <Row
+                help={t('settings.micDenoiseHelp')}
+                label={t('settings.micDenoise')}
+                note={draft.micDenoise !== 'off' && !draft.captureMic ? {text: t('settings.micDenoiseNoMic')} : null}
+              >
+                <Select
+                  label={t('settings.micDenoise')}
+                  value={draft.micDenoise}
+                  onChange={(micDenoise) => update({micDenoise})}
+                  options={[
+                    ['off', t('settings.denoiseOff')],
+                    ['low', t('settings.denoiseLow')],
+                    ['medium', t('settings.denoiseMedium')],
+                    ['high', t('settings.denoiseHigh')],
+                  ]}
                 />
               </Row>
             </div>
@@ -1103,6 +1133,68 @@ export function Settings() {
                 ]}
               />
             </Row>
+          </div>
+          <div className="pref-group">
+            <h3>{t('upload.heading')}</h3>
+            <Row label={t('upload.enabled')} help={t('upload.enabledHelp')}>
+              <Toggle
+                label={t('upload.enabled')}
+                checked={draft.uploadEnabled}
+                onChange={(uploadEnabled) => update({uploadEnabled})}
+              />
+            </Row>
+            {draft.uploadEnabled ? (
+              <>
+                <Row label={t('upload.url')}>
+                  <TextField
+                    label={t('upload.url')}
+                    mono
+                    wide
+                    placeholder="https://clip.example.com"
+                    value={draft.uploadUrl}
+                    onChange={(uploadUrl) => update({uploadUrl})}
+                  />
+                </Row>
+                <Row label={t('upload.token')} help={t('upload.tokenHelp')}>
+                  <TextField
+                    label={t('upload.token')}
+                    mono
+                    wide
+                    type="password"
+                    value={draft.uploadToken}
+                    onChange={(uploadToken) => update({uploadToken})}
+                  />
+                </Row>
+                <Row label={t('upload.test')}>
+                  <button type="button" className="btn btn-sm" disabled={testingUpload} onClick={() => void testUpload()}>
+                    {testingUpload ? t('upload.testing') : t('upload.testButton')}
+                  </button>
+                </Row>
+                <Row label={t('upload.auto')} help={t('upload.autoHelp')}>
+                  <Toggle
+                    label={t('upload.auto')}
+                    checked={draft.uploadAuto}
+                    onChange={(uploadAuto) => update({uploadAuto})}
+                  />
+                </Row>
+                {draft.uploadAuto ? (
+                  <Row label={t('upload.copyLink')} help={t('upload.copyLinkHelp')}>
+                    <Toggle
+                      label={t('upload.copyLink')}
+                      checked={draft.uploadCopyLink}
+                      onChange={(uploadCopyLink) => update({uploadCopyLink})}
+                    />
+                  </Row>
+                ) : null}
+                <Row label={t('upload.deleteRemote')} help={t('upload.deleteRemoteHelp')}>
+                  <Toggle
+                    label={t('upload.deleteRemote')}
+                    checked={draft.uploadDeleteRemote}
+                    onChange={(uploadDeleteRemote) => update({uploadDeleteRemote})}
+                  />
+                </Row>
+              </>
+            ) : null}
           </div>
           <Fold title={t('preferences.network')} value={draft.port}>
             <Row label={t('settings.port')}>

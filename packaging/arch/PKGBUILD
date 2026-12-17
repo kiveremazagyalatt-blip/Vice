@@ -1,0 +1,90 @@
+# Builds an Arch package from this checkout:
+#   cd packaging/arch && makepkg -si
+pkgname=vice-clipper-blackhu
+pkgver=2.21.2
+pkgrel=1
+pkgdesc="Vice with a microphone noise filter and uploads to your own clip server"
+arch=('any')
+url="https://github.com/kiveremazagyalatt-blip/Vice"
+license=('GPL-3.0-or-later')
+install=vice-clipper-blackhu.install
+# Takes the place of the AUR package. The different name keeps yay from
+# "updating" it back to the original.
+provides=('vice-clipper')
+conflicts=('vice-clipper')
+depends=(
+    'python'
+    'systemd'
+    'python-evdev'
+    'python-aiohttp'
+    'python-click'
+    'python-psutil'
+    'python-pywebview'
+    'python-tomli-w'
+    'python-pyqt6-webengine'
+    'python-qtpy'
+    'ffmpeg'
+    'gpu-screen-recorder'
+    'webkit2gtk-4.1'
+    'gstreamer'
+    'gst-plugins-base'
+    'gst-plugins-good'
+    'wl-clipboard'
+    'xclip'
+    'xdotool'
+    'xorg-xprop'
+    'wmctrl'
+)
+optdepends=(
+    'cloudflared: share links without a clip server'
+    'libnotify: tells you when an upload is done'
+    'wf-recorder: Wayland fallback recording backend'
+    'kdotool: game detection on KDE Plasma Wayland'
+    'python-gobject: keyboard overlay'
+    'python-cairo: keyboard overlay'
+    'gtk-layer-shell: keyboard overlay on Wayland'
+    'python-vosk-git: voice clipping'
+)
+makedepends=(
+    'git'
+    'python-build'
+    'python-installer'
+    'python-setuptools'
+    'python-wheel'
+)
+
+_checkout() { git -C "$startdir" rev-parse --show-toplevel; }
+
+pkgver() {
+    cd "$(_checkout)"
+    printf '%s.r%s' "$(sed -n 's/^__version__ = "\(.*\)"/\1/p' vice/__init__.py)" \
+        "$(git rev-list --count HEAD)"
+}
+
+prepare() {
+    # Files git knows about, so nothing left over in the folder gets packaged.
+    cd "$(_checkout)"
+    rm -rf "$srcdir/vice-src"
+    mkdir "$srcdir/vice-src"
+    git ls-files -z --cached --others --exclude-standard |
+        tar --null --files-from=- --create | tar --extract --directory="$srcdir/vice-src"
+}
+
+build() {
+    cd "$srcdir/vice-src"
+    python -m build --wheel --no-isolation
+}
+
+check() {
+    cd "$srcdir/vice-src"
+    python -m compileall -q vice
+}
+
+package() {
+    cd "$srcdir/vice-src"
+    python -m installer --destdir="$pkgdir" dist/*.whl
+    install -Dm644 vice.desktop "$pkgdir/usr/share/applications/vice.desktop"
+    install -Dm644 assets/vice.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vice.svg"
+    install -Dm644 packaging/vice.rules "$pkgdir/usr/lib/udev/rules.d/70-vice-input.rules"
+    install -Dm644 packaging/vice.service "$pkgdir/usr/lib/systemd/user/vice.service"
+}
