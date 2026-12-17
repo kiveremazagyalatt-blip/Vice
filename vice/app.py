@@ -1029,12 +1029,14 @@ def _run_webview(url: str) -> None:
             for cmd in attempts:
                 p = None
                 try:
+                    # No pipe for stderr: these tools leave a process behind
+                    # that keeps the clipboard, and it would hold the pipe
+                    # open. Waiting for its end timed out on every copy, so a
+                    # copy that had worked was reported as failed.
                     p = _sp.Popen(cmd, stdin=_sp.PIPE,
-                                  stdout=_sp.DEVNULL, stderr=_sp.PIPE)
-                    _, stderr = p.communicate(input=payload, timeout=2.0)
-                    log.debug("copy_to_clipboard: %s rc=%s stderr=%r",
-                              cmd[0], p.returncode,
-                              (stderr or b"").decode(errors="replace")[:200])
+                                  stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                    p.communicate(input=payload, timeout=2.0)
+                    log.debug("copy_to_clipboard: %s rc=%s", cmd[0], p.returncode)
                     if p.returncode == 0:
                         return True
                 except FileNotFoundError:
