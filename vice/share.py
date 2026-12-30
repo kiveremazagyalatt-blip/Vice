@@ -293,7 +293,9 @@ def _save_share_tokens(tokens: dict[str, str]) -> None:
     tmp = SHARE_TOKENS_PATH.with_suffix(".json.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     # A leftover temp file from a crash keeps its old mode through O_CREAT.
-    os.fchmod(fd, 0o600)
+    # Windows has no fchmod; the file is in the user's own profile there.
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as fh:
         fh.write(json.dumps(tokens))
     tmp.replace(SHARE_TOKENS_PATH)

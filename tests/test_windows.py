@@ -198,3 +198,25 @@ class SoundcardPatchTests(unittest.TestCase):
         self.assertEqual(calls["fmt"][:2], b"\xfe\xff")
         self.assertEqual(client.samplerate, 48000)
         self.assertFalse(calls["flags"] & 0x00020000)
+
+
+class ShareTokenTests(unittest.TestCase):
+    def test_tokens_save_without_fchmod(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from vice import share
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "share_tokens.json"
+            saved = getattr(os, "fchmod", None)
+            with mock.patch.object(share, "SHARE_TOKENS_PATH", path):
+                if saved is not None:
+                    del os.fchmod
+                try:
+                    share._save_share_tokens({"a": "b"})
+                finally:
+                    if saved is not None:
+                        os.fchmod = saved
+            self.assertEqual(path.read_text(), '{"a": "b"}')
