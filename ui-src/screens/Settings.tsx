@@ -515,7 +515,14 @@ export function Settings() {
                   label={t('settings.encoder')}
                   value={draft.encoder}
                   onChange={(encoder) => update({encoder})}
-                  options={[
+                  options={onWindows ? [
+                    ['auto', t('settings.optAutoRecommended')],
+                    ['h264_nvenc', t('settings.encoderH264Nvenc')],
+                    ['hevc_nvenc', t('settings.encoderHevcNvenc')],
+                    ['h264_amf', t('settings.encoderH264Amf')],
+                    ['h264_qsv', t('settings.encoderH264Qsv')],
+                    ['libx264', t('settings.encoderX264')],
+                  ] : [
                     ['auto', t('settings.optAutoRecommended')],
                     ['h264_nvenc', t('settings.encoderH264Nvenc')],
                     ['hevc_nvenc', t('settings.encoderHevcNvenc')],

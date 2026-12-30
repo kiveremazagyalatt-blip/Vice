@@ -93,6 +93,12 @@ class AudioSource:
             while self._held > _MAX_LAG and len(self._chunks) > 1:
                 self._held -= len(self._chunks.popleft())
 
+    def drain(self) -> None:
+        """Forget what is buffered, which belongs to the time before now."""
+        with self._lock:
+            self._chunks.clear()
+            self._held = 0
+
     def take(self, count: int):
         """Exactly *count* frames: what arrived, then silence."""
         import numpy as np
@@ -132,6 +138,44 @@ class ToneSource(AudioSource):
             time.sleep(0.005)
 
 
+_soundcard = None
+_soundcard_lock = threading.Lock()
+
+
+def soundcard_module():
+    """soundcard, imported once on a thread of its own that never ends.
+
+    Its import joins COM's multithreaded apartment and fails if the thread
+    already joined COM, and two threads importing it at once see it half
+    done. The thread staying alive keeps the apartment open for the device
+    threads, which then use it without joining themselves. The window's
+    thread needs the other kind of apartment, so it must not be this one.
+    """
+    global _soundcard
+    with _soundcard_lock:
+        if _soundcard is None:
+            done = threading.Event()
+            failure: list[BaseException] = []
+
+            def keeper() -> None:
+                global _soundcard
+                try:
+                    import soundcard
+                    _soundcard = soundcard
+                except BaseException as exc:
+                    failure.append(exc)
+                done.set()
+                threading.Event().wait()  # keep COM alive
+
+            threading.Thread(target=keeper, daemon=True, name="SoundcardCOM").start()
+            done.wait(20)
+            if failure:
+                raise failure[0]
+            if _soundcard is None:
+                raise RuntimeError("The sound system did not start")
+        return _soundcard
+
+
 class DeviceSource(AudioSource):
     """The speakers (loopback) or a microphone, through WASAPI.
 
@@ -156,12 +200,7 @@ class DeviceSource(AudioSource):
         return mic, mic.name
 
     def run(self) -> None:
-        try:  # each thread that talks to WASAPI has to join COM itself
-            import ctypes
-            ctypes.windll.ole32.CoInitializeEx(None, 0)
-        except Exception:
-            pass
-        import soundcard as sc
+        sc = soundcard_module()
         while not self._stop.is_set():
             try:
                 device, label = self._device(sc)
@@ -198,9 +237,11 @@ class AudioClock:
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
+        """Start the clock. The sources are started by their owner, because
+        they outlive any one ffmpeg."""
         for source in (self.desktop, self.mic):
             if source:
-                source.start()
+                source.drain()
         self.started_at = time.time_ns() // 1000
         self._origin = time.monotonic()
         self._thread = threading.Thread(target=self._run, daemon=True, name="AudioClock")
@@ -208,9 +249,6 @@ class AudioClock:
 
     def stop(self) -> None:
         self._stop.set()
-        for source in (self.desktop, self.mic):
-            if source:
-                source.stop()
         if self._thread:
             self._thread.join(timeout=2)
 
@@ -274,12 +312,15 @@ def first_frame_clock(started_at: int) -> str:
 class Plan:
     """One way to record: where the picture comes from and what encodes it."""
 
-    def __init__(self, capture: str, encoder: str) -> None:
+    def __init__(self, capture: str, encoder: str, download: bool = False) -> None:
         self.capture, self.encoder = capture, encoder
+        # Hand the encoder ordinary frames instead of the GPU's own. Slower,
+        # but it works where a driver cannot share the captured texture.
+        self.download = download
 
     @property
     def label(self) -> str:
-        return f"{self.capture} + {self.encoder}"
+        return f"{self.capture} + {self.encoder}" + (" (via memory)" if self.download else "")
 
     @property
     def on_gpu(self) -> bool:
@@ -299,7 +340,11 @@ def plans_for(rc, encoders: set[str], test_source: str = "") -> list[Plan]:
         order = [wanted] + [e for e in order if e != wanted]
     gpu = [e for e in order if e in encoders and not e.startswith("lib")]
     cpu = "libx265" if wanted == "libx265" and "libx265" in encoders else "libx264"
-    plans = [Plan("ddagrab", e) for e in gpu]
+    plans = []
+    for e in gpu:
+        plans.append(Plan("ddagrab", e))
+        if e != "h264_qsv":  # QSV is given ordinary frames anyway
+            plans.append(Plan("ddagrab", e, download=True))
     plans += [Plan("ddagrab", cpu), Plan("gdigrab", cpu)]
     return plans
 
@@ -344,7 +389,7 @@ def record_command(plan: Plan, rc, started_at: int, segment_dir: Path, wrap: int
     # The picture: onto the shared clock, then whatever the encoder wants.
     chain = [first_frame_clock(started_at)]
     on_d3d = plan.capture == "ddagrab"
-    if on_d3d and (size or plan.encoder in ("h264_qsv", "libx264", "libx265")):
+    if on_d3d and (size or plan.download or plan.encoder in ("h264_qsv", "libx264", "libx265")):
         chain += ["hwdownload", "format=bgra"]
         on_d3d = False
     if size:
@@ -456,6 +501,7 @@ class WindowsRecorder(Recorder):
         self._audio_factory = audio_factory or self._devices
         self._proc: Optional[subprocess.Popen] = None
         self._clock: Optional[AudioClock] = None
+        self._sources: tuple = (None, None)
         self._log: deque[str] = deque(maxlen=40)
         self._watchdog: Optional[asyncio.Task] = None
         self._stopping = False
@@ -503,11 +549,12 @@ class WindowsRecorder(Recorder):
             if mic and mic_src is not None and isinstance(mic_src, DeviceSource):
                 wanted = str(self.cfg.recording.microphone_source or "")
                 mic_src.name = wanted.split(":", 1)[1] if wanted.startswith("device:") else ""
-            self._clock = AudioClock(desk_src, mic_src)
-            self._clock.start()
+            self._sources = (desk_src, mic_src)
+            for source in self._sources:
+                if source:
+                    source.start()
         else:
-            self._clock = None
-        started_at = self._clock.started_at if self._clock else time.time_ns() // 1000
+            self._sources = (None, None)
 
         encoders = available_encoders()
         plans = plans_for(self.cfg.recording, encoders, self.test_source)
@@ -517,7 +564,7 @@ class WindowsRecorder(Recorder):
             plans.sort(key=lambda p: p.label != self.plan.label)
         reasons = []
         for plan in plans:
-            why = self._launch(plan, started_at, audio, mic)
+            why = self._launch(plan, audio, mic)
             if not why:
                 self.plan = plan
                 self.error = ""
@@ -528,15 +575,22 @@ class WindowsRecorder(Recorder):
             reasons.append(f"{plan.label}: {why}")
             log.warning("Could not record with %s: %s", plan.label, why)
         self.error = "Recording could not start. " + " | ".join(reasons[-3:])
-        if self._clock:
-            self._clock.stop()
-            self._clock = None
+        self._stop_sources()
 
-    def _launch(self, plan: Plan, started_at: int, audio: bool, mic: bool) -> str:
+    def _launch(self, plan: Plan, audio: bool, mic: bool) -> str:
         """Start ffmpeg with *plan*. Returns why it failed, or "" once the
         first segment is on disk."""
         shutil.rmtree(self.buffer_dir, ignore_errors=True)
         self.buffer_dir.mkdir(parents=True, exist_ok=True)
+        # Every ffmpeg counts the sound from its own first sample, so every
+        # ffmpeg gets a clock of its own. Reusing one after a failed attempt
+        # would put the sound off by however long that attempt took.
+        if self._clock:
+            self._clock.stop()
+        self._clock = AudioClock(*self._sources) if (audio or mic) else None
+        if self._clock:
+            self._clock.start()
+        started_at = self._clock.started_at if self._clock else time.time_ns() // 1000
         cmd = record_command(plan, self.cfg.recording, started_at, self.buffer_dir, self._wrap(),
                              audio and self._clock is not None, mic and self._clock is not None,
                              self.test_source)
@@ -562,7 +616,11 @@ class WindowsRecorder(Recorder):
             self._clock.detach(proc.stdin)
         self._kill(proc)
         lines = [l for l in self._log if l.strip()]
-        return " / ".join(lines[-3:])[:600] if lines else "ffmpeg wrote nothing"
+        if lines:
+            log.warning("ffmpeg's output with %s:\n  %s", plan.label, "\n  ".join(lines[-25:]))
+        # The first error is the cause; what follows is mostly its fallout.
+        causes = [l for l in lines if "rror" in l or "ailed" in l or "nvalid" in l] or lines
+        return " / ".join(causes[:3])[:600] if causes else "ffmpeg wrote nothing"
 
     def _drain(self, proc: subprocess.Popen) -> None:
         for raw in iter(proc.stderr.readline, b""):
@@ -597,6 +655,16 @@ class WindowsRecorder(Recorder):
         if self._clock:
             self._clock.stop()
             self._clock = None
+        self._stop_sources()
+
+    def _stop_sources(self) -> None:
+        if self._clock:
+            self._clock.stop()
+            self._clock = None
+        for source in self._sources:
+            if source:
+                source.stop()
+        self._sources = (None, None)
 
     async def _watch(self) -> None:
         """Start ffmpeg again when it dies, which a driver reset or leaving a

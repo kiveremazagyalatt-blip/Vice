@@ -70,8 +70,8 @@ class SegmentTests(unittest.TestCase):
         from vice.win_recorder import plans_for
         rc = RecordingConfig()
         labels = [p.label for p in plans_for(rc, {"h264_nvenc", "h264_qsv", "libx264"})]
-        self.assertEqual(labels, ["ddagrab + h264_nvenc", "ddagrab + h264_qsv",
-                                  "ddagrab + libx264", "gdigrab + libx264"])
+        self.assertEqual(labels, ["ddagrab + h264_nvenc", "ddagrab + h264_nvenc (via memory)",
+                                  "ddagrab + h264_qsv", "ddagrab + libx264", "gdigrab + libx264"])
         rc.encoder = "h264_qsv"
         self.assertEqual(plans_for(rc, {"h264_nvenc", "h264_qsv"})[0].encoder, "h264_qsv")
 

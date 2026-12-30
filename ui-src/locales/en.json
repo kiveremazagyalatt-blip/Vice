@@ -813,6 +813,8 @@
     "encoderHevcVulkan": "HEVC (Vulkan, GSR)",
     "encoderAv1Vulkan": "AV1 (Vulkan, GSR)",
     "encoderH264Nvenc": "NVIDIA H.264 (NVENC)",
+    "encoderH264Amf": "AMD H.264 (AMF)",
+    "encoderH264Qsv": "Intel H.264 (Quick Sync)",
     "encoderHevcNvenc": "NVIDIA H.265 (NVENC)",
     "encoderH264Vaapi": "AMD or Intel H.264 (VAAPI)",
     "encoderHevcVaapi": "AMD or Intel H.265 (VAAPI)",

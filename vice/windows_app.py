@@ -131,6 +131,8 @@ class Hotkeys(threading.Thread):
 
     def bind(self, wanted: dict[str, str]) -> None:
         """*wanted* maps an action name to a hotkey string."""
+        if wanted == self._wanted and self._tid:
+            return
         self._wanted = dict(wanted)
         self._ready.wait(5)
         if self._tid:
