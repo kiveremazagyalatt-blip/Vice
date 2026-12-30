@@ -336,7 +336,9 @@ def record_command(plan: Plan, rc, started_at: int, segment_dir: Path, wrap: int
         cmd += ["-f", "gdigrab", "-framerate", str(fps), "-draw_mouse", "1", "-i", "desktop"]
 
     if audio or mic:
-        cmd += ["-thread_queue_size", "4096", "-f", "s16le", "-ar", str(RATE),
+        # No -thread_queue_size: current ffmpeg gives every input its own
+        # thread and takes that option for outputs only.
+        cmd += ["-f", "s16le", "-ar", str(RATE),
                 "-ac", str(CHANNELS), "-i", "pipe:0"]
 
     # The picture: onto the shared clock, then whatever the encoder wants.
@@ -560,7 +562,7 @@ class WindowsRecorder(Recorder):
             self._clock.detach(proc.stdin)
         self._kill(proc)
         lines = [l for l in self._log if l.strip()]
-        return lines[-1][:300] if lines else "ffmpeg wrote nothing"
+        return " / ".join(lines[-3:])[:600] if lines else "ffmpeg wrote nothing"
 
     def _drain(self, proc: subprocess.Popen) -> None:
         for raw in iter(proc.stderr.readline, b""):
