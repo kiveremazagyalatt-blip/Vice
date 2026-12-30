@@ -654,8 +654,11 @@
   }
 }
 
-.titlebar .wordmark {
-  line-height: 1;
+/* Plain text, not the wordmark: the logo sits right below in the sidebar. */
+.titlebar-name {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }
 
 .titlebar-state {

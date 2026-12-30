@@ -58,7 +58,7 @@ export function TitleBar() {
             data-on={recording || undefined}
             aria-hidden="true"
           />
-          <Wordmark height={13} />
+          <span className="titlebar-name">Vice</span>
           <span className="titlebar-state">
             {recording ? t("titlebar.recording") : t("titlebar.notRecording")}
           </span>
