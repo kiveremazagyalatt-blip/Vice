@@ -28,6 +28,7 @@ import os
 import shutil
 import struct
 import sys
+import tempfile
 import wave
 from importlib.resources import files as _pkg_files
 from pathlib import Path
@@ -211,7 +212,7 @@ def _wav_for(name: str, volume: float, pack: str = CLASSIC) -> bytes:
 # ── Playback ───────────────────────────────────────────────────────────────────
 
 # Stable temp paths so we never accumulate files
-_TMP_DIR = Path("/tmp/vice")
+_TMP_DIR = Path(tempfile.gettempdir()) / "vice"
 
 
 def _find_player() -> Optional[str]:
@@ -385,6 +386,9 @@ async def _play_custom(player: str, sound: Path) -> bool:
 
 async def _play(name: str, volume: float, custom: Optional[str] = None,
                 pack: str = CLASSIC) -> None:
+    if sys.platform == "win32":
+        await _play_windows(name, volume, custom, pack)
+        return
     player = _find_player()
     if not player:
         log.debug("No audio player found (paplay/aplay/ffplay); skipping notification")
@@ -413,6 +417,28 @@ async def _play(name: str, volume: float, custom: Optional[str] = None,
     problem = await _run_player(player, tone)
     if problem is not None:
         log.debug("Audio playback error: %s", problem)
+
+
+async def _play_windows(name: str, volume: float, custom: Optional[str], pack: str) -> None:
+    """Windows plays a WAV itself, with no player program to find."""
+    from .winsys import play_wav
+    sound = resolve_custom_sound(custom)
+    if sound is None or sound.suffix.lower() != ".wav":
+        pack = normalize_pack(pack)
+        level = int(round(_clamp_volume(volume) * 100))
+        sound = _TMP_DIR / f"snd_{pack}_{name}_{level}.wav"
+        wav_data = _wav_for(name, volume, pack)
+        try:
+            _TMP_DIR.mkdir(parents=True, exist_ok=True)
+            if not sound.exists() or sound.stat().st_size != len(wav_data):
+                sound.write_bytes(wav_data)
+        except OSError as exc:
+            log.debug("Failed to write notification WAV: %s", exc)
+            return
+    try:
+        await asyncio.to_thread(play_wav, sound)
+    except Exception as exc:
+        log.debug("Audio playback error: %s", exc)
 
 
 # ── Public helpers (fire-and-forget, safe to call from any async context) ──────

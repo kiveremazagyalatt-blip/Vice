@@ -329,6 +329,9 @@ export function Settings() {
   // not just configured (backend can be "auto").
   const windowCaptureBackend = draft.backend === 'gsr' || status.backend === 'gpu-screen-recorder';
   const windowCaptureSupported = windowCaptureBackend && !status.window_capture_unavailable;
+  // The Windows build records its own way, so the Linux capture choices
+  // (gpu-screen-recorder, PipeWire sources, the key overlay) do not apply.
+  const onWindows = status.platform?.os_id === 'windows';
 
   return (
     <div className="settings">
@@ -337,7 +340,7 @@ export function Settings() {
       </header>
 
       <nav className="settings-rail" aria-label={t('settings.sections')}>
-        {SECTIONS.map(([id, labelKey]) => (
+        {SECTIONS.filter(([id]) => !onWindows || (id !== 'overlay' && id !== 'discord')).map(([id, labelKey]) => (
           <button
             key={id}
             type="button"
@@ -400,7 +403,7 @@ export function Settings() {
                   options={displayOptions(draft, displays)}
                 />
               </Row>
-              <Row
+              {onWindows ? null : (<Row
                 help={t('preferences.captureTip')}
                 label={t('settings.windowCapture')}
                 note={
@@ -422,8 +425,8 @@ export function Settings() {
                     update({windowCapture, followMouse: windowCapture ? false : draft.followMouse})
                   }
                 />
-              </Row>
-              <Row
+              </Row>)}
+              {onWindows ? null : (<Row
                 help={t('preferences.mouseTip')}
                 label={t('settings.followMouse')}
                 note={
@@ -441,7 +444,7 @@ export function Settings() {
                   disabled={!followSupported || draft.windowCapture}
                   onChange={(followMouse) => update({followMouse})}
                 />
-              </Row>
+              </Row>)}
             </div>
           </div>
           <div className="subsection">
@@ -496,7 +499,7 @@ export function Settings() {
                 draft.colorDepth + ' ' + t('preferences.bits'),
               ].join(' · ')}
             >
-              <Row label={t('settings.container')} help={t('settings.containerHelp')}>
+              {onWindows ? null : (<Row label={t('settings.container')} help={t('settings.containerHelp')}>
                 <Select
                   label={t('settings.container')}
                   value={draft.container}
@@ -506,7 +509,7 @@ export function Settings() {
                     ['mkv', t('settings.containerMkv')],
                   ]}
                 />
-              </Row>
+              </Row>)}
               <Row label={t('settings.encoder')} help={t('settings.encoderHelp')}>
                 <Select
                   label={t('settings.encoder')}
@@ -528,7 +531,7 @@ export function Settings() {
                   ]}
                 />
               </Row>
-              <Row label={t('settings.colourDepth')} help={t('settings.colourDepthHelp')}>
+              {onWindows ? null : (<Row label={t('settings.colourDepth')} help={t('settings.colourDepthHelp')}>
                 <Select
                   label={t('settings.colourDepth')}
                   value={draft.colorDepth}
@@ -538,7 +541,7 @@ export function Settings() {
                     ['10', t('settings.colour10')],
                   ]}
                 />
-              </Row>
+              </Row>)}
             </Fold>
             <Fold
               title={t('preferences.engine')}
@@ -551,7 +554,7 @@ export function Settings() {
                   : t('preferences.standard')
               }
             >
-              <Row label={t('settings.replayStorage')} help={t('settings.replayStorageHelp')}>
+              {onWindows ? null : (<Row label={t('settings.replayStorage')} help={t('settings.replayStorageHelp')}>
                 <Select
                   label={t('settings.replayStorage')}
                   value={draft.replayStorage}
@@ -562,8 +565,8 @@ export function Settings() {
                     ['disk', t('settings.replayDisk')],
                   ]}
                 />
-              </Row>
-              <Row label={t('settings.backend')} help={t('settings.backendHelp')}>
+              </Row>)}
+              {onWindows ? null : (<Row label={t('settings.backend')} help={t('settings.backendHelp')}>
                 <Select
                   label={t('settings.backend')}
                   value={draft.backend}
@@ -575,9 +578,9 @@ export function Settings() {
                     ['ffmpeg', t('settings.backendFfmpeg')],
                   ]}
                 />
-              </Row>
+              </Row>)}
               {status.gsr?.flatpak || draft.gsrSource !== 'auto' ? (
-                <Row label={t('settings.gsrSource')} help={t('settings.gsrSourceHelp')}>
+                onWindows ? null : (<Row label={t('settings.gsrSource')} help={t('settings.gsrSourceHelp')}>
                   <Select
                     label={t('settings.gsrSource')}
                     value={draft.gsrSource}
@@ -588,9 +591,9 @@ export function Settings() {
                       ['flatpak', t('settings.gsrSourceFlatpak')],
                     ]}
                   />
-                </Row>
+                </Row>)
               ) : null}
-              <Row label={t('settings.gsrArgs')} stack>
+              {onWindows ? null : (<Row label={t('settings.gsrArgs')} stack>
                 <TextField
                   label={t('settings.gsrArgs')}
                   wide
@@ -599,7 +602,7 @@ export function Settings() {
                   placeholder="-k hevc -bm cbr -q 20000 -fm cfr"
                   onChange={(gsrArgs) => update({gsrArgs})}
                 />
-              </Row>
+              </Row>)}
             </Fold>
           </div>
         </Card>
@@ -615,14 +618,14 @@ export function Settings() {
                   onChange={(captureAudio) => update({captureAudio})}
                 />
               </Row>
-              <Row label={t('settings.desktopSource')} note={desktopSourceNote(draft, sources)}>
+              {onWindows ? null : (<Row label={t('settings.desktopSource')} note={desktopSourceNote(draft, sources)}>
                 <Select
                   label={t('settings.desktopSource')}
                   value={draft.desktopSource}
                   onChange={(desktopSource) => update({desktopSource})}
                   options={groupedSourceOptions(draft.desktopSource, sources.sources)}
                 />
-              </Row>
+              </Row>)}
               {draft.audioTracks.length === 0 ? (
                 <Row label={t('settings.desktopVolume')}>
                   <Slider
@@ -651,14 +654,14 @@ export function Settings() {
                   }}
                 />
               </Row>
-              <Row label={t('settings.micSource')}>
+              {onWindows ? null : (<Row label={t('settings.micSource')}>
                 <Select
                   label={t('settings.micSource')}
                   value={draft.micSource}
                   onChange={(micSource) => update({micSource})}
                   options={micSourceOptions(draft.micSource, sources.sources)}
                 />
-              </Row>
+              </Row>)}
               {draft.audioTracks.length === 0 ? (
                 <Row label={t('settings.micVolume')}>
                   <Slider
@@ -672,13 +675,13 @@ export function Settings() {
                   />
                 </Row>
               ) : null}{' '}
-              <Row help={t('preferences.monoTip')} label={t('settings.micMono')}>
+              {onWindows ? null : (<Row help={t('preferences.monoTip')} label={t('settings.micMono')}>
                 <Toggle
                   label={t('settings.micMono')}
                   checked={draft.micMono}
                   onChange={(micMono) => update({micMono})}
                 />
-              </Row>
+              </Row>)}
               <Row
                 help={t('settings.micDenoiseHelp')}
                 label={t('settings.micDenoise')}
@@ -701,7 +704,7 @@ export function Settings() {
               title={t('preferences.compat')}
               value={draft.wfMicStrategy !== 'prompt' ? t('preferences.saved') : t('preferences.standard')}
             >
-              <Row label={t('settings.wfMicMode')} help={t('settings.wfMicModeHelp')}>
+              {onWindows ? null : (<Row label={t('settings.wfMicMode')} help={t('settings.wfMicModeHelp')}>
                 <Select
                   label={t('settings.wfMicMode')}
                   value={draft.wfMicStrategy}
@@ -712,14 +715,14 @@ export function Settings() {
                     ['mic_only', t('settings.wfMicOnly')],
                   ]}
                 />
-              </Row>
+              </Row>)}
             </Fold>
             <Fold
               title={t('preferences.tracks')}
               value={t('preferences.trackCount', {count: draft.audioTracks.length})}
               open={draft.audioTracks.length > 0}
             >
-              <Row label={t('settings.audioTracks')} stack help={t('settings.audioTracksHelp')}>
+              {onWindows ? null : (<Row label={t('settings.audioTracks')} stack help={t('settings.audioTracksHelp')}>
                 <AudioTracks
                   tracks={draft.audioTracks}
                   sources={sources.sources}
@@ -756,14 +759,14 @@ export function Settings() {
                       .finally(() => setRefreshing(false));
                   }}
                 />
-              </Row>
-              <Row label={t('settings.mixFirstTrack')} help={t('settings.mixFirstTrackHelp')}>
+              </Row>)}
+              {onWindows ? null : (<Row label={t('settings.mixFirstTrack')} help={t('settings.mixFirstTrackHelp')}>
                 <Toggle
                   label={t('settings.mixFirstTrack')}
                   checked={draft.mixFirstTrack}
                   onChange={(mixFirstTrack) => update({mixFirstTrack})}
                 />
-              </Row>
+              </Row>)}
             </Fold>
             <div className="pref-group">
               <h3>{t('preferences.notifications')}</h3>
@@ -828,7 +831,7 @@ export function Settings() {
                   }}
                 />
               </Row>
-              <Row immediate label={t('settings.screenshotKey')}>
+              {onWindows ? null : (<Row immediate label={t('settings.screenshotKey')}>
                 <div className="key-pair">
                   <KeyCapture
                     value={draft.screenshotKey}
@@ -866,8 +869,8 @@ export function Settings() {
                     </button>
                   ) : null}
                 </div>
-              </Row>
-              <Row immediate label={t('settings.keyOverlayKey')}>
+              </Row>)}
+              {onWindows ? null : (<Row immediate label={t('settings.keyOverlayKey')}>
                 <div className="key-pair">
                   <KeyCapture
                     value={draft.keyOverlayKey}
@@ -905,7 +908,7 @@ export function Settings() {
                     </button>
                   ) : null}
                 </div>
-              </Row>
+              </Row>)}
               <Row label={t('settings.clipPresets')} stack help={t('settings.clipPresetsHelp')}>
                 <ClipPresets
                   presets={draft.clipPresets}
@@ -935,7 +938,7 @@ export function Settings() {
           <div className="subsection">
             <div className="pref-group">
               <h3>{t('preferences.voice')}</h3>
-              <Row
+              {onWindows ? null : (<Row
                 help={t('preferences.voiceTip')}
                 label={t('settings.voiceClipping')}
                 note={
@@ -965,19 +968,19 @@ export function Settings() {
                   checked={draft.voiceEnabled}
                   onChange={(voiceEnabled) => update({voiceEnabled})}
                 />
-              </Row>
+              </Row>)}
               {draft.voiceEnabled ? (
                 <>
-                  <Row label={t('settings.voiceCustomPhrase')} help={t('settings.voiceCustomPhraseHelp')}>
+                  {onWindows ? null : (<Row label={t('settings.voiceCustomPhrase')} help={t('settings.voiceCustomPhraseHelp')}>
                     <TextField
                       label={t('settings.voiceCustomPhrase')}
                       value={draft.voiceCustomPhrase}
                       placeholder={t('settings.voiceCustomPhrasePlaceholder')}
                       onChange={(voiceCustomPhrase) => update({voiceCustomPhrase})}
                     />
-                  </Row>
+                  </Row>)}
 
-                  <Row label={t('settings.voiceSensitivity')} help={t('settings.voiceSensitivityHelp')}>
+                  {onWindows ? null : (<Row label={t('settings.voiceSensitivity')} help={t('settings.voiceSensitivityHelp')}>
                     <Slider
                       label={t('settings.voiceSensitivity')}
                       value={draft.voiceSensitivity}
@@ -987,9 +990,9 @@ export function Settings() {
                       onChange={(voiceSensitivity) => update({voiceSensitivity})}
                       format={(v) => `${v}%`}
                     />
-                  </Row>
+                  </Row>)}
 
-                  <Row label={t('settings.voiceCooldown')} help={t('settings.voiceCooldownHelp')}>
+                  {onWindows ? null : (<Row label={t('settings.voiceCooldown')} help={t('settings.voiceCooldownHelp')}>
                     <Slider
                       label={t('settings.voiceCooldown')}
                       value={draft.voiceCooldown}
@@ -999,7 +1002,7 @@ export function Settings() {
                       onChange={(voiceCooldown) => update({voiceCooldown})}
                       format={(v) => `${v}s`}
                     />
-                  </Row>
+                  </Row>)}
                 </>
               ) : null}
             </div>
@@ -1107,13 +1110,13 @@ export function Settings() {
           <p className="pref-explain">{t('preferences.port')}</p>
           <div className="pref-group">
             <h3>{t('preferences.links')}</h3>
-            <Row help={t('settings.publicLinkHelp')} label={t('settings.publicLink')}>
+            {onWindows ? null : (<Row help={t('settings.publicLinkHelp')} label={t('settings.publicLink')}>
               <Toggle
                 label={t('settings.publicLink')}
                 checked={draft.cloudflareTunnel}
                 onChange={(cloudflareTunnel) => update({cloudflareTunnel})}
               />
-            </Row>
+            </Row>)}
             <Row help={t('preferences.sharingTip')} label={t('settings.shareDiscordFile')}>
               <Toggle
                 label={t('settings.shareDiscordFile')}
@@ -1464,13 +1467,13 @@ export function Settings() {
               title={t('preferences.preview')}
               value={draft.hardwareDecode ? t('preferences.saved') : t('preferences.standard')}
             >
-              <Row help={t('preferences.windowRestart')} label={t('settings.hardwareDecode')}>
+              {onWindows ? null : (<Row help={t('preferences.windowRestart')} label={t('settings.hardwareDecode')}>
                 <Toggle
                   label={t('settings.hardwareDecode')}
                   checked={draft.hardwareDecode}
                   onChange={(hardwareDecode) => update({hardwareDecode})}
                 />
-              </Row>
+              </Row>)}
             </Fold>
             <div className="pref-group">
               <h3>{t('preferences.updates')}</h3>

@@ -775,6 +775,6 @@ def save(cfg: Config) -> None:
     # to read it.
     fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as fh:
-        if cfg.sharing.upload_token:
+        if cfg.sharing.upload_token and hasattr(os, "fchmod"):
             os.fchmod(fh.fileno(), 0o600)
         tomli_w.dump(_drop_none(data), fh)

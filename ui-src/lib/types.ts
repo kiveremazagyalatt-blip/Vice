@@ -138,7 +138,7 @@ export interface PlatformInfo {
   immutable: boolean;
   /** Fedora Atomic, where the input group needs copying into /etc/group. */
   fedora_atomic?: boolean;
-  packaging: 'flatpak' | 'aur' | 'script' | 'nix' | 'unknown';
+  packaging: 'flatpak' | 'aur' | 'script' | 'nix' | 'windows' | 'unknown';
   /** "gamescope" in Steam Deck Game Mode, else the desktop's name. */
   session: string;
 }

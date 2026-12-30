@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import logging
-import fcntl
 import os
-import pwd
+
+try:  # neither exists on Windows, where the daemon has its own lock
+    import fcntl
+    import pwd
+except ImportError:
+    fcntl = pwd = None
 import re
 import shutil
 import socket
@@ -102,6 +106,8 @@ def claim_daemon_lock(socket_file: Path, timeout: float = 0.0):
 
 def actual_home_dir() -> Path:
     """Return the current user's real home directory without trusting $HOME."""
+    if pwd is None:
+        return Path.home()
     try:
         return Path(pwd.getpwuid(os.getuid()).pw_dir)
     except Exception:

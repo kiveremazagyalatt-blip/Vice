@@ -43,7 +43,7 @@ from importlib.resources import files as _pkg_files
 
 from aiohttp import WSMsgType, web
 
-from . import __version__
+from . import __version__, winsys
 from . import keys as keystore
 from .editor import (DISCORD_MAX_BYTES, DISCORD_MAX_MB, DiscordTooLarge, EditorProjectStore,
                      ExportBusy, ExportManager, KeyBurn, Source, build_export_cmd,
@@ -462,6 +462,8 @@ async def copy_image_to_clipboard(path: Path) -> tuple[bool, str]:
     mime = _IMAGE_MIME.get(path.suffix.lower())
     if not mime:
         return False, f"{path.suffix} is not an image format Vice can copy."
+    if winsys.IS_WINDOWS:
+        return await winsys.copy_image(path)
     if shutil.which("wl-copy"):
         cmd = ["wl-copy", "--type", mime]
     elif shutil.which("xclip"):
@@ -686,6 +688,9 @@ async def _xdg_open(target: Path) -> None:
     kfmclient that no longer exists (#252). It also needs the session's
     search paths to find the file manager and start it (#283).
     """
+    if winsys.IS_WINDOWS:
+        await asyncio.to_thread(winsys.open_path, target)
+        return
     try:
         await asyncio.to_thread(load_user_systemd_env)
         env = await asyncio.to_thread(session_launch_env)
@@ -926,12 +931,15 @@ async def _make_upload_copy(path: Path, meta: dict, max_mb: int, mix_first: bool
 
     why = ""
     for pre, video in attempts:
-        cmd = ["nice", "-n", "15", "ffmpeg", "-hide_banner", "-loglevel", "error", *pre,
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", *pre,
                "-i", str(path), "-map", "0:v:0", *video, *sound,
                "-movflags", "+faststart", "-f", "mp4", "-y", str(tmp)]
+        if not winsys.IS_WINDOWS:
+            cmd = ["nice", "-n", "15", *cmd]
         try:
             proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                **winsys.popen_flags(low_priority=True))
             _, stderr = await communicate_with_timeout(proc, timeout=1800)
         except asyncio.TimeoutError:
             why = "ffmpeg timed out"
@@ -1423,7 +1431,10 @@ class ShareServer:
 
         self._public_runner = web.AppRunner(self._public_app, access_log=None)
         await self._public_runner.setup()
-        self._public_site = web.TCPSite(self._public_runner, "0.0.0.0", public_port)
+        # On Windows links come from the clip server, and listening on the
+        # network would only get a firewall prompt in the user's face.
+        self._public_site = web.TCPSite(self._public_runner,
+                                        "127.0.0.1" if winsys.IS_WINDOWS else "0.0.0.0", public_port)
         await self._public_site.start()
 
         self._local_base_url = f"http://127.0.0.1:{local_port}"
@@ -1432,7 +1443,7 @@ class ShareServer:
         log.info("Vice public share server: %s", self._public_bind_url)
         if self.cfg.sharing.base_url:
             log.info("Vice public base URL override: %s", self.cfg.sharing.base_url)
-        elif public_host not in {"127.0.0.1", "0.0.0.0"}:
+        elif public_host not in {"127.0.0.1", "0.0.0.0"} and not winsys.IS_WINDOWS:
             try:
                 self._legacy_public_site = web.TCPSite(self._public_runner, public_host, local_port)
                 await self._legacy_public_site.start()
@@ -2610,6 +2621,9 @@ class ShareServer:
                     {"ok": False, "error": "Could not build a Discord-sized copy"})
             path = copy_path
 
+        if winsys.IS_WINDOWS:
+            ok, why = await winsys.copy_file(path)
+            return web.json_response({"ok": ok, **({} if ok else {"error": why})})
         uri = path.resolve().as_uri()
         # Chromium and Electron read pasted files from text/uri-list. Both
         # tools keep owning the selection in the background after forking,
@@ -3197,6 +3211,11 @@ class ShareServer:
         backend = (req.query.get("backend") or self.cfg.recording.backend or "auto").strip() or "auto"
         # Enumeration shells out (with timeouts); keep it off the event loop.
         from .active_window import pointer_display_supported
+        if winsys.IS_WINDOWS:
+            displays = await asyncio.to_thread(winsys.list_displays)
+            return web.json_response({"backend": "windows", "displays": displays, "warning": None,
+                                      "selected": self.cfg.recording.display,
+                                      "follow_mouse_supported": False})
         payload = await asyncio.to_thread(list_display_options, backend)
         payload["selected"] = self.cfg.recording.display
         payload["follow_mouse_supported"] = pointer_display_supported()

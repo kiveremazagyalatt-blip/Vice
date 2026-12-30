@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from . import __version__
+from . import __version__, winsys
 from .runtime import actual_home_dir
 
 log = logging.getLogger("vice.uploads")
@@ -486,6 +486,8 @@ class UploadManager:
 async def copy_text(text: str) -> bool:
     """Put *text* on the clipboard from the daemon. The window may be closed,
     and is never focused while somebody is in a game."""
+    if winsys.IS_WINDOWS:
+        return await winsys.copy_text(text)
     if shutil.which("wl-copy") and os.environ.get("WAYLAND_DISPLAY"):
         cmd = ["wl-copy"]
     elif shutil.which("xclip"):
@@ -507,6 +509,9 @@ async def copy_text(text: str) -> bool:
 
 
 async def desktop_notify(title: str, body: str) -> None:
+    if winsys.IS_WINDOWS:
+        winsys.notify(title, body)
+        return
     if not shutil.which("notify-send"):
         return
     try:

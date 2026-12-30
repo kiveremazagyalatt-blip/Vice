@@ -1,0 +1,670 @@
+"""The Windows recorder: a replay buffer made of one-second pieces on disk.
+
+One ffmpeg process captures the screen (Desktop Duplication, or GDI where
+that is refused), encodes it on the GPU where it can, and writes it as a
+rolling ring of short MPEG-TS segments. Saving a clip joins the newest
+segments into an MP4 without encoding anything again, which is why it takes
+a moment and costs no frames in the game.
+
+The sound does not come from ffmpeg, which cannot record what the speakers
+play on Windows. Vice records the speakers and the microphone itself and
+feeds them to ffmpeg's stdin as one three-channel stream (desktop left,
+desktop right, microphone). That stream is the clock: it carries exactly 48000
+samples for every second since it started, padding silence while a device
+has nothing, so a sample's place in it says when it happened. The picture is
+put on the same clock by its first frame, which is stamped with the wall
+clock when it arrives. Everything after that keeps ffmpeg's own timing.
+
+The parts here that are not Windows API calls run on Linux too, which is how
+the tests drive the whole pipeline with a test picture and test tones.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import logging
+import math
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Callable, Optional
+
+from .config import Config
+from .media import probe_media_detailed
+from .recorder import Recorder, _denoise_filter, _next_clip_path, filename_tag
+from .runtime import resolve_path
+
+log = logging.getLogger("vice.win_recorder")
+
+RATE = 48000
+CHANNELS = 3          # desktop left, desktop right, microphone
+SEGMENT_SECONDS = 1
+_TICK = 0.01
+# How far a device may run ahead of the clock before its oldest sound is
+# dropped. Devices run on their own crystal, so they drift a little.
+_MAX_LAG = int(RATE * 0.25)
+NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+
+# ── sound ────────────────────────────────────────────────────────────────────
+
+class AudioSource:
+    """A device feeding one or two channels into the mix. Subclasses fill
+    *self._buffer* with float frames from their own thread."""
+
+    def __init__(self, channels: int) -> None:
+        self.channels = channels
+        self._chunks: deque = deque()
+        self._held = 0
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.error = ""
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run_guarded, daemon=True,
+                                        name=type(self).__name__)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _run_guarded(self) -> None:
+        try:
+            self.run()
+        except Exception as exc:  # a device that is gone is silence, not a crash
+            self.error = str(exc) or type(exc).__name__
+            log.warning("%s stopped: %s", type(self).__name__, self.error)
+
+    def run(self) -> None:
+        raise NotImplementedError
+
+    def push(self, frames) -> None:
+        import numpy as np
+        frames = np.asarray(frames, dtype=np.float32).reshape(-1, self.channels)
+        with self._lock:
+            self._chunks.append(frames)
+            self._held += len(frames)
+            while self._held > _MAX_LAG and len(self._chunks) > 1:
+                self._held -= len(self._chunks.popleft())
+
+    def take(self, count: int):
+        """Exactly *count* frames: what arrived, then silence."""
+        import numpy as np
+        out = np.zeros((count, self.channels), dtype=np.float32)
+        filled = 0
+        with self._lock:
+            while filled < count and self._chunks:
+                chunk = self._chunks[0]
+                n = min(count - filled, len(chunk))
+                out[filled:filled + n] = chunk[:n]
+                filled += n
+                self._held -= n
+                if n == len(chunk):
+                    self._chunks.popleft()
+                else:
+                    self._chunks[0] = chunk[n:]
+        return out
+
+
+class ToneSource(AudioSource):
+    """A test tone at real time, for the tests and for `vice-windows selftest`
+    on machines without sound devices."""
+
+    def __init__(self, channels: int, freq: float, level: float = 0.2) -> None:
+        super().__init__(channels)
+        self.freq, self.level, self._n = freq, level, 0
+
+    def run(self) -> None:
+        import numpy as np
+        started = time.monotonic()
+        while not self._stop.is_set():
+            due = int((time.monotonic() - started) * RATE) - self._n
+            if due > 0:
+                t = (np.arange(self._n, self._n + due) / RATE)[:, None]
+                self.push(np.repeat(np.sin(2 * np.pi * self.freq * t) * self.level, self.channels, 1))
+                self._n += due
+            time.sleep(0.005)
+
+
+class DeviceSource(AudioSource):
+    """The speakers (loopback) or a microphone, through WASAPI.
+
+    Follows the default device: plugging in a headset moves the recording to
+    it within a couple of seconds, the way the rest of Windows behaves.
+    """
+
+    def __init__(self, loopback: bool, name: str = "") -> None:
+        super().__init__(2 if loopback else 1)
+        self.loopback, self.name = loopback, name
+
+    def _device(self, sc):
+        if self.loopback:
+            speaker = sc.default_speaker()
+            return sc.get_microphone(id=str(speaker.name), include_loopback=True), speaker.name
+        if self.name:
+            for mic in sc.all_microphones():
+                if self.name.lower() in mic.name.lower():
+                    return mic, mic.name
+            log.warning("Microphone %r not found, using the default one", self.name)
+        mic = sc.default_microphone()
+        return mic, mic.name
+
+    def run(self) -> None:
+        try:  # each thread that talks to WASAPI has to join COM itself
+            import ctypes
+            ctypes.windll.ole32.CoInitializeEx(None, 0)
+        except Exception:
+            pass
+        import soundcard as sc
+        while not self._stop.is_set():
+            try:
+                device, label = self._device(sc)
+                log.info("Recording %s from %s", "desktop sound" if self.loopback else "the microphone", label)
+                checked = time.monotonic()
+                with device.recorder(samplerate=RATE, channels=self.channels, blocksize=RATE // 100) as rec:
+                    while not self._stop.is_set():
+                        self.push(rec.record(numframes=RATE // 100))
+                        if time.monotonic() - checked > 2:
+                            checked = time.monotonic()
+                            if self._device(sc)[1] != label:
+                                log.info("The default %s changed", "speaker" if self.loopback else "microphone")
+                                break
+                self.error = ""
+            except Exception as exc:
+                self.error = str(exc) or type(exc).__name__
+                log.warning("Sound device failed, trying again: %s", self.error)
+                self._stop.wait(2)
+
+
+class AudioClock:
+    """Writes the three-channel stream to ffmpeg at exactly the real rate.
+
+    *started_at* is the wall clock, in microseconds, of the stream's first
+    sample, which is what the picture's timestamps are measured from.
+    """
+
+    def __init__(self, desktop: Optional[AudioSource], mic: Optional[AudioSource]) -> None:
+        self.desktop, self.mic = desktop, mic
+        self.started_at = 0
+        self._sinks: list = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        for source in (self.desktop, self.mic):
+            if source:
+                source.start()
+        self.started_at = time.time_ns() // 1000
+        self._origin = time.monotonic()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="AudioClock")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        for source in (self.desktop, self.mic):
+            if source:
+                source.stop()
+        if self._thread:
+            self._thread.join(timeout=2)
+
+    def attach(self, sink) -> None:
+        with self._lock:
+            self._sinks.append(sink)
+
+    def detach(self, sink) -> None:
+        with self._lock:
+            if sink in self._sinks:
+                self._sinks.remove(sink)
+
+    def _run(self) -> None:
+        import numpy as np
+        written = 0
+        while not self._stop.is_set():
+            due = int((time.monotonic() - self._origin) * RATE) - written
+            if due > 0:
+                frame = np.zeros((due, CHANNELS), dtype=np.float32)
+                if self.desktop:
+                    frame[:, 0:2] = self.desktop.take(due)
+                if self.mic:
+                    frame[:, 2:3] = self.mic.take(due)
+                data = (np.clip(frame, -1, 1) * 32767).astype("<i2").tobytes()
+                written += due
+                with self._lock:
+                    sinks = list(self._sinks)
+                for sink in sinks:
+                    try:
+                        sink.write(data)
+                        sink.flush()
+                    except (OSError, ValueError):
+                        self.detach(sink)  # ffmpeg is gone; the recorder restarts it
+            self._stop.wait(_TICK)
+
+
+# ── ffmpeg ───────────────────────────────────────────────────────────────────
+
+def ffmpeg_path() -> str:
+    return shutil.which("ffmpeg") or "ffmpeg"
+
+
+def available_encoders() -> set[str]:
+    try:
+        out = subprocess.run([ffmpeg_path(), "-hide_banner", "-encoders"], capture_output=True,
+                             text=True, timeout=10, creationflags=NO_WINDOW).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return {line.split()[1] for line in out.splitlines() if line.startswith(" V")}
+
+
+def first_frame_clock(started_at: int) -> str:
+    """setpts expression putting the first frame at its arrival on the wall
+    clock, measured from the sound's first sample, and keeping the source's
+    own spacing after it. Register 0 holds the offset from then on."""
+    us = "PTS*TB*1000000"
+    return (f"setpts='({us}+if(eq(N\\,0)\\,st(0\\,RTCTIME-{started_at}-{us})\\,ld(0)))"
+            f"/(TB*1000000)'")
+
+
+class Plan:
+    """One way to record: where the picture comes from and what encodes it."""
+
+    def __init__(self, capture: str, encoder: str) -> None:
+        self.capture, self.encoder = capture, encoder
+
+    @property
+    def label(self) -> str:
+        return f"{self.capture} + {self.encoder}"
+
+    @property
+    def on_gpu(self) -> bool:
+        return self.encoder not in ("libx264", "libx265")
+
+    def __repr__(self) -> str:
+        return f"Plan({self.label})"
+
+
+def plans_for(rc, encoders: set[str], test_source: str = "") -> list[Plan]:
+    """Every way worth trying, best first."""
+    if test_source:
+        return [Plan("test", "libx264")]
+    wanted = (rc.encoder or "auto").strip()
+    order = ["h264_nvenc", "h264_amf", "h264_qsv"]
+    if wanted not in ("auto", "copy", ""):
+        order = [wanted] + [e for e in order if e != wanted]
+    gpu = [e for e in order if e in encoders and not e.startswith("lib")]
+    cpu = "libx265" if wanted == "libx265" and "libx265" in encoders else "libx264"
+    plans = [Plan("ddagrab", e) for e in gpu]
+    plans += [Plan("ddagrab", cpu), Plan("gdigrab", cpu)]
+    return plans
+
+
+def _size(rc) -> Optional[tuple[int, int]]:
+    try:
+        w, h = (int(x) for x in str(rc.resolution or "").lower().split("x"))
+        return (w - w % 2, h - h % 2) if w > 0 and h > 0 else None
+    except ValueError:
+        return None
+
+
+def _display_index(rc) -> int:
+    try:
+        return max(0, int(str(rc.display or "0").strip()))
+    except ValueError:
+        return 0
+
+
+def record_command(plan: Plan, rc, started_at: int, segment_dir: Path, wrap: int,
+                   audio: bool, mic: bool, test_source: str = "") -> list[str]:
+    """The ffmpeg command for *plan*, writing segments into *segment_dir*."""
+    fps = max(10, min(int(rc.fps or 60), 240))
+    quality = max(10, min(int(rc.crf or 23), 40))
+    size = _size(rc)
+    cmd = [ffmpeg_path(), "-hide_banner", "-loglevel", "warning", "-nostats", "-copyts"]
+
+    if plan.capture == "test":
+        cmd += ["-f", "lavfi", "-i", f"{test_source},realtime"]
+    elif plan.capture == "ddagrab":
+        cmd += ["-f", "lavfi", "-i",
+                f"ddagrab=output_idx={_display_index(rc)}:framerate={fps}:draw_mouse=1"]
+    else:
+        cmd += ["-f", "gdigrab", "-framerate", str(fps), "-draw_mouse", "1", "-i", "desktop"]
+
+    if audio or mic:
+        cmd += ["-thread_queue_size", "4096", "-f", "s16le", "-ar", str(RATE),
+                "-ac", str(CHANNELS), "-i", "pipe:0"]
+
+    # The picture: onto the shared clock, then whatever the encoder wants.
+    chain = [first_frame_clock(started_at)]
+    on_d3d = plan.capture == "ddagrab"
+    if on_d3d and (size or plan.encoder in ("h264_qsv", "libx264", "libx265")):
+        chain += ["hwdownload", "format=bgra"]
+        on_d3d = False
+    if size:
+        chain.append(f"scale={size[0]}:{size[1]}:flags=bicubic")
+    if not on_d3d:
+        chain.append("format=nv12" if plan.on_gpu else "format=yuv420p")
+    graph = [f"[0:v]{','.join(chain)}[v]"]
+
+    # The sound: desktop and microphone out of the three channels, the
+    # microphone cleaned up on the way, then one track, since that is what
+    # Discord and browsers play.
+    if audio or mic:
+        parts = []
+        if audio and mic:
+            graph.append("[1:a]asplit=2[da][ma]")
+            desk_in, mic_in = "[da]", "[ma]"
+        else:
+            desk_in = mic_in = "[1:a]"
+        if audio:
+            graph.append(f"{desk_in}pan=stereo|c0=c0|c1=c1,volume={rc.desktop_volume:g}[desk]")
+            parts.append("[desk]")
+        if mic:
+            level = str(getattr(rc, "microphone_denoise", "off") or "off")
+            clean = _denoise_filter(level)
+            graph.append(f"{mic_in}pan=mono|c0=c2" + (f",{clean}" if clean else "")
+                         + f",volume={rc.microphone_volume:g},pan=stereo|c0=c0|c1=c0[mic]")
+            parts.append("[mic]")
+        if len(parts) == 2:
+            graph.append("[desk][mic]amix=inputs=2:normalize=0:duration=first:dropout_transition=0[a]")
+        else:
+            graph.append(f"{parts[0]}anull[a]")
+
+    cmd += ["-filter_complex", ";".join(graph), "-map", "[v]"]
+    if audio or mic:
+        cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "160k", "-ar", str(RATE)]
+
+    cmd += ["-c:v", plan.encoder, "-g", str(fps),
+            "-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_SECONDS})"]
+    if plan.encoder.endswith("_nvenc"):
+        cmd += ["-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", str(quality), "-b:v", "0",
+                "-maxrate", "60M", "-bufsize", "120M", "-bf", "0", "-forced-idr", "1"]
+    elif plan.encoder.endswith("_amf"):
+        cmd += ["-usage", "lowlatency", "-quality", "speed", "-rc", "cqp",
+                "-qp_i", str(quality), "-qp_p", str(quality), "-bf", "0"]
+    elif plan.encoder.endswith("_qsv"):
+        cmd += ["-preset", "veryfast", "-global_quality", str(quality), "-look_ahead", "0", "-bf", "0"]
+    else:
+        cmd += ["-preset", "ultrafast", "-crf", str(quality), "-bf", "0"]
+
+    cmd += ["-f", "segment", "-segment_time", str(SEGMENT_SECONDS), "-segment_format", "mpegts",
+            "-segment_wrap", str(wrap), "-segment_list", "segments.csv",
+            "-segment_list_type", "csv", "-segment_list_size", str(wrap),
+            "-reset_timestamps", "0", "-max_muxing_queue_size", "4096",
+            str(segment_dir / "seg%05d.ts")]
+    return cmd
+
+
+def read_segments(segment_dir: Path, wrap: int) -> list[tuple[str, float, float]]:
+    """(file, start, end) of the finished segments, oldest first, followed by
+    the one still being written, whose end is unknown (math.inf)."""
+    listed: list[tuple[str, float, float]] = []
+    for _ in range(5):  # ffmpeg rewrites the list after every segment
+        try:
+            with (segment_dir / "segments.csv").open(newline="") as fh:
+                listed = [(row[0], float(row[1]), float(row[2])) for row in csv.reader(fh) if len(row) >= 3]
+            if listed:
+                break
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.05)
+    if not listed:
+        return []
+    last = listed[-1]
+    try:
+        following = f"seg{(int(last[0][3:8]) + 1) % wrap:05d}.ts"
+        newest = segment_dir / following
+        if newest.stat().st_mtime >= (segment_dir / last[0]).stat().st_mtime and newest.stat().st_size:
+            listed.append((following, last[2], math.inf))
+    except (OSError, ValueError):
+        pass
+    return listed
+
+
+def pick_segments(segments: list[tuple[str, float, float]], seconds: float) -> list[str]:
+    """The newest segments that together hold at least *seconds*."""
+    if not segments:
+        return []
+    end = segments[-1][1] + SEGMENT_SECONDS if math.isinf(segments[-1][2]) else segments[-1][2]
+    # From the newest segment that starts early enough. Segments start on a
+    # keyframe, so starting on one keeps the clip clean.
+    first = 0
+    for i, segment in enumerate(segments):
+        if segment[1] <= end - seconds + 0.001:
+            first = i
+    return [s[0] for s in segments[first:]]
+
+
+# ── the recorder ─────────────────────────────────────────────────────────────
+
+class WindowsRecorder(Recorder):
+    """Recorder for Windows. *test_source* replaces the screen with an ffmpeg
+    test picture, and *audio_factory* the sound devices with test tones."""
+
+    def __init__(self, cfg: Config, buffer_dir: Path, test_source: str = "",
+                 audio_factory: Optional[Callable[[bool, bool], tuple]] = None) -> None:
+        super().__init__(cfg)
+        self.buffer_dir = buffer_dir
+        self.test_source = test_source
+        self._audio_factory = audio_factory or self._devices
+        self._proc: Optional[subprocess.Popen] = None
+        self._clock: Optional[AudioClock] = None
+        self._log: deque[str] = deque(maxlen=40)
+        self._watchdog: Optional[asyncio.Task] = None
+        self._stopping = False
+        self.plan: Optional[Plan] = None
+        self.cpu_fallback = False
+        self.cpu_fallback_reason: Optional[str] = None
+        self.codec_fallback = False
+        self.error = ""
+
+    @property
+    def name(self) -> str:
+        return f"Windows ({self.plan.label})" if self.plan else "Windows"
+
+    def last_output(self) -> str:
+        return "\n".join(self._log)
+
+    def is_healthy(self) -> bool:
+        return bool(self._proc and self._proc.poll() is None)
+
+    @staticmethod
+    def _devices(audio: bool, mic: bool) -> tuple:
+        return (DeviceSource(loopback=True) if audio else None,
+                DeviceSource(loopback=False) if mic else None)
+
+    def _wrap(self) -> int:
+        return max(10, int(self.cfg.recording.buffer_duration or 120)) // SEGMENT_SECONDS + 4
+
+    def _wants(self) -> tuple[bool, bool]:
+        rc = self.cfg.recording
+        return bool(rc.capture_audio), bool(rc.capture_microphone)
+
+    # ── starting and stopping ──
+
+    async def start(self) -> None:
+        self._stopping = False
+        await asyncio.to_thread(self._start_blocking)
+        self._running = self.is_healthy()
+        if self._watchdog is None or self._watchdog.done():
+            self._watchdog = asyncio.create_task(self._watch())
+
+    def _start_blocking(self) -> None:
+        audio, mic = self._wants()
+        if audio or mic:
+            desk_src, mic_src = self._audio_factory(audio, mic)
+            if mic and mic_src is not None and isinstance(mic_src, DeviceSource):
+                wanted = str(self.cfg.recording.microphone_source or "")
+                mic_src.name = wanted.split(":", 1)[1] if wanted.startswith("device:") else ""
+            self._clock = AudioClock(desk_src, mic_src)
+            self._clock.start()
+        else:
+            self._clock = None
+        started_at = self._clock.started_at if self._clock else time.time_ns() // 1000
+
+        encoders = available_encoders()
+        plans = plans_for(self.cfg.recording, encoders, self.test_source)
+        if self.plan and any(p.label == self.plan.label for p in plans):
+            # The one that worked last time goes first, so a restart after a
+            # settings change does not try the failing ones again.
+            plans.sort(key=lambda p: p.label != self.plan.label)
+        reasons = []
+        for plan in plans:
+            why = self._launch(plan, started_at, audio, mic)
+            if not why:
+                self.plan = plan
+                self.error = ""
+                self.cpu_fallback = not plan.on_gpu and plan.capture != "test"
+                self.cpu_fallback_reason = ("; ".join(reasons) or None) if self.cpu_fallback else None
+                log.info("Recording with %s", plan.label)
+                return
+            reasons.append(f"{plan.label}: {why}")
+            log.warning("Could not record with %s: %s", plan.label, why)
+        self.error = "Recording could not start. " + " | ".join(reasons[-3:])
+        if self._clock:
+            self._clock.stop()
+            self._clock = None
+
+    def _launch(self, plan: Plan, started_at: int, audio: bool, mic: bool) -> str:
+        """Start ffmpeg with *plan*. Returns why it failed, or "" once the
+        first segment is on disk."""
+        shutil.rmtree(self.buffer_dir, ignore_errors=True)
+        self.buffer_dir.mkdir(parents=True, exist_ok=True)
+        cmd = record_command(plan, self.cfg.recording, started_at, self.buffer_dir, self._wrap(),
+                             audio and self._clock is not None, mic and self._clock is not None,
+                             self.test_source)
+        log.debug("ffmpeg: %s", subprocess.list2cmdline(cmd))
+        self._log.clear()
+        proc = subprocess.Popen(cmd, cwd=self.buffer_dir,
+                                stdin=subprocess.PIPE if self._clock else subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                creationflags=NO_WINDOW)
+        threading.Thread(target=self._drain, args=(proc,), daemon=True).start()
+        if self._clock:
+            self._clock.attach(proc.stdin)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                time.sleep(0.2)  # let the log reader catch the last words
+                break
+            if (self.buffer_dir / "segments.csv").exists():
+                self._proc = proc
+                return ""
+            time.sleep(0.1)
+        if self._clock and proc.stdin:
+            self._clock.detach(proc.stdin)
+        self._kill(proc)
+        lines = [l for l in self._log if l.strip()]
+        return lines[-1][:300] if lines else "ffmpeg wrote nothing"
+
+    def _drain(self, proc: subprocess.Popen) -> None:
+        for raw in iter(proc.stderr.readline, b""):
+            line = raw.decode(errors="replace").rstrip()
+            if line:
+                self._log.append(line)
+                log.debug("ffmpeg: %s", line)
+
+    @staticmethod
+    def _kill(proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    async def stop(self) -> None:
+        self._stopping = True
+        if self._watchdog:
+            self._watchdog.cancel()
+            self._watchdog = None
+        await asyncio.to_thread(self._stop_blocking)
+        self._running = False
+
+    def _stop_blocking(self) -> None:
+        if self._proc:
+            if self._clock and self._proc.stdin:
+                self._clock.detach(self._proc.stdin)
+            self._kill(self._proc)
+            self._proc = None
+        if self._clock:
+            self._clock.stop()
+            self._clock = None
+
+    async def _watch(self) -> None:
+        """Start ffmpeg again when it dies, which a driver reset or leaving a
+        fullscreen game can cause."""
+        while not self._stopping:
+            await asyncio.sleep(2)
+            if self._stopping or self.is_healthy():
+                continue
+            log.warning("ffmpeg stopped, restarting it: %s", self.last_output().splitlines()[-1:] or "")
+            await asyncio.to_thread(self._stop_blocking)
+            await asyncio.to_thread(self._start_blocking)
+            self._running = self.is_healthy()
+
+    # ── clips ──
+
+    async def save_clip(self, duration: Optional[int] = None) -> Optional[Path]:
+        self.last_save_signal_at = time.monotonic()
+        seconds = int(duration or self.cfg.recording.clip_duration or 30)
+        if not self.is_healthy():
+            self.last_clip_error = self.error or "Vice is not recording right now."
+            return None
+        # The segment being written holds up to the last second; giving it a
+        # moment means the clip ends where the key was pressed.
+        await asyncio.sleep(0.4)
+        names = pick_segments(read_segments(self.buffer_dir, self._wrap()), seconds)
+        if not names:
+            self.last_clip_error = "Nothing has been recorded yet."
+            return None
+        out_dir = resolve_path(self.cfg.output.directory)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tag = await self._clip_tag()
+        path = _next_clip_path(out_dir, "mp4", filename_tag(tag), self._clip_name_template())
+        tmp = path.with_name(f".{path.stem}.part.mp4")
+        ok, why = await asyncio.to_thread(self._join, names, tmp)
+        if not ok:
+            tmp.unlink(missing_ok=True)
+            self.last_clip_error = f"Could not save the clip: {why}"
+            log.warning(self.last_clip_error)
+            return None
+        tmp.replace(path)
+        meta, why = await probe_media_detailed(path)
+        if not meta:
+            self.last_clip_error = f"The saved clip does not play: {why}"
+            return None
+        self._emit(path)
+        return path
+
+    def _join(self, names: list[str], out: Path) -> tuple[bool, str]:
+        # Copied first: the ring may overwrite the oldest piece while ffmpeg
+        # reads, and copying a few MB takes far less time than that.
+        staging = self.buffer_dir.parent / "saving"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True)
+        try:
+            for name in names:
+                shutil.copyfile(self.buffer_dir / name, staging / name)
+            cmd = [ffmpeg_path(), "-hide_banner", "-loglevel", "error",
+                   "-i", "concat:" + "|".join(names), "-map", "0", "-c", "copy",
+                   "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
+                   "-f", "mp4", "-y", str(out)]
+            proc = subprocess.run(cmd, cwd=staging, capture_output=True, timeout=120,
+                                  creationflags=NO_WINDOW)
+            if proc.returncode:
+                return False, proc.stderr.decode(errors="replace").strip()[-300:]
+            return True, ""
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+    async def start_session(self, tag: Optional[str] = None) -> Optional[Path]:
+        log.warning("Session recording is not available on Windows yet")
+        return None

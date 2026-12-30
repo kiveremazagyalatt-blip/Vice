@@ -337,7 +337,7 @@ export function Home() {
             duration: <span key="duration">{formatDuration(clipDuration, true)}</span>,
           })}
         </b>
-        <span>{t('home.sessionKey', {key: hotkey})}</span>
+        {status.platform?.os_id === 'windows' ? null : <span>{t('home.sessionKey', {key: hotkey})}</span>}
       </span>
       <kbd>{hotkey}</kbd>
     </button>

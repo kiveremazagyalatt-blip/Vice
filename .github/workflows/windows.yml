@@ -1,0 +1,104 @@
+name: windows
+
+# Builds Vice for Windows, records a clip with it on a real Windows machine,
+# uploads that clip to a clip server, and puts the installer on Releases.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python packages
+        run: python -m pip install -r packaging/windows/requirements.txt
+
+      - name: Get ffmpeg
+        run: |
+          $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
+          Invoke-WebRequest https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip -OutFile $zip
+          Expand-Archive $zip "$env:RUNNER_TEMP\ffmpeg"
+          New-Item -ItemType Directory -Force build\ffmpeg | Out-Null
+          Get-ChildItem "$env:RUNNER_TEMP\ffmpeg" -Recurse -Include ffmpeg.exe, ffprobe.exe | Copy-Item -Destination build\ffmpeg
+          build\ffmpeg\ffmpeg.exe -hide_banner -version | Select-Object -First 1
+          build\ffmpeg\ffmpeg.exe -hide_banner -filters | Select-String -Pattern "ddagrab|arnndn|gdigrab"
+
+      - name: Unit tests
+        run: |
+          $env:PATH = "$PWD\build\ffmpeg;$env:PATH"
+          python -m unittest tests.test_windows -v
+
+      - name: Build Vice.exe
+        run: pyinstaller --noconfirm --distpath dist --workpath build\pyinstaller packaging/windows/vice.spec
+
+      - name: Record a clip with Vice.exe and upload it
+        run: |
+          $token = "ci-token-" + ("x" * 40)
+          $env:PUBLIC_URL = "http://127.0.0.1:8790"; $env:UPLOAD_TOKEN = $token
+          $env:DATA_DIR = "$env:RUNNER_TEMP\clips"; $env:PORT = "8790"
+          $server = Start-Process python -ArgumentList "server\clipserver.py" -PassThru -NoNewWindow
+          Start-Sleep 3
+          $p = Start-Process dist\Vice\Vice.exe -PassThru -Wait -ArgumentList @(
+            "--selftest", "$env:RUNNER_TEMP\selftest.json", "--seconds", "5",
+            "--upload-url", "http://127.0.0.1:8790", "--upload-token", $token, "--debug")
+          Stop-Process $server -ErrorAction SilentlyContinue
+          Get-Content "$env:RUNNER_TEMP\selftest.json"
+          Get-Content "$env:LOCALAPPDATA\Vice\vice.log" -Tail 60
+          if ($p.ExitCode -ne 0) { throw "The self-test failed" }
+
+      - name: Build the installer
+        run: |
+          $version = (Select-String -Path vice\__init__.py -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
+          $version = "$version.$(git rev-list --count HEAD)"
+          "VERSION=$version" | Out-File -Append $env:GITHUB_ENV
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc "/DAppVersion=$version" packaging\windows\vice.iss
+          if ($LASTEXITCODE) { throw "ISCC failed" }
+          Get-Item dist\ViceSetup.exe
+
+      - name: Install it silently and check it is there
+        run: |
+          Start-Process dist\ViceSetup.exe -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=autostart"
+          $exe = "$env:LOCALAPPDATA\Programs\Vice\Vice.exe"
+          if (-not (Test-Path $exe)) { throw "Vice.exe was not installed" }
+          Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Vice
+          Get-Process Vice -ErrorAction SilentlyContinue | Stop-Process -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vice-windows
+          path: dist/ViceSetup.exe
+
+      - name: Put it on the Releases page
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          Windows 10 / 11, 64-bit. Download **ViceSetup.exe** and run it.
+
+          Windows may warn that the publisher is unknown, because the installer is not signed: click **More info**, then **Run anyway**.
+          "@
+          gh release delete windows --yes --cleanup-tag 2>$null
+          gh release create windows dist/ViceSetup.exe --target $env:GITHUB_SHA --title "Vice for Windows $env:VERSION" --notes $notes
