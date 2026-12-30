@@ -28,6 +28,7 @@ import math
 import shutil
 import subprocess
 import sys
+import struct
 import threading
 import time
 from collections import deque
@@ -142,6 +143,63 @@ _soundcard = None
 _soundcard_lock = threading.Lock()
 
 
+def _float_format(channels: int, samplerate: int) -> bytes:
+    """A WAVEFORMATEXTENSIBLE asking for 32-bit float, byte for byte.
+
+    soundcard's own struct is laid out with padding the real one has not,
+    so the bytes are written here instead of through it.
+    """
+    mask = {1: 0x4, 2: 0x3}.get(channels, (1 << channels) - 1)
+    return (struct.pack("<HHIIHHH", 0xFFFE, channels, samplerate, samplerate * channels * 4,
+                        channels * 4, 32, 22)
+            + struct.pack("<HI", 32, mask)
+            + struct.pack("<IHH", 3, 0, 0x10) + bytes([0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]))
+
+
+def _patch_soundcard() -> None:
+    """Let soundcard open devices whose shared format is not 32-bit float.
+
+    soundcard asserts that a device's mix format is extensible float, and
+    many microphones report 16-bit PCM instead. Windows converts for us
+    anyway (AUTOCONVERTPCM), so on such a device we ask for float directly.
+    """
+    try:
+        from soundcard import mediafoundation as mf
+    except Exception:
+        return
+    client = getattr(mf, "_AudioClient", None)
+    if client is None or getattr(client, "_vice_patched", False):
+        return
+    original = client.__init__
+
+    def init(self, ptr, samplerate, channels, blocksize, isloopback, exclusive_mode=False):
+        try:
+            return original(self, ptr, samplerate, channels, blocksize, isloopback, exclusive_mode)
+        except AssertionError:
+            pass
+        self._ptr = ptr
+        self.channelmap = list(range(channels)) if isinstance(channels, int) else list(channels)
+        if blocksize is None:
+            blocksize = self.deviceperiod[0] * samplerate
+        count = len(set(self.channelmap))
+        raw = mf._ffi.new("char[]", _float_format(count, int(samplerate)))
+        fmt = mf._ffi.cast("WAVEFORMATEXTENSIBLE*", raw)
+        sharemode = (mf._ole32.AUDCLNT_SHAREMODE_EXCLUSIVE if exclusive_mode
+                     else mf._ole32.AUDCLNT_SHAREMODE_SHARED)
+        flags = 0x00100000 | 0x80000000 | 0x08000000 | 0x00080000
+        if isloopback:
+            flags |= 0x00020000
+        duration = int(blocksize / samplerate * 10_000_000)
+        hr = self._ptr[0][0].lpVtbl.Initialize(self._ptr[0], sharemode, flags, duration, 0, fmt,
+                                               mf._ffi.NULL)
+        mf._com.check_error(hr)
+        self.samplerate = samplerate
+        self._idle_start_time = None
+
+    client.__init__ = init
+    client._vice_patched = True
+
+
 def soundcard_module():
     """soundcard, imported once on a thread of its own that never ends.
 
@@ -161,6 +219,7 @@ def soundcard_module():
                 global _soundcard
                 try:
                     import soundcard
+                    _patch_soundcard()
                     _soundcard = soundcard
                 except BaseException as exc:
                     failure.append(exc)

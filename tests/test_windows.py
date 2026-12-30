@@ -145,3 +145,56 @@ class RecorderTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SoundcardPatchTests(unittest.TestCase):
+    def test_falls_back_to_float_when_mix_format_is_pcm(self):
+        import sys
+        import types
+        from vice import win_recorder
+
+        calls = {}
+
+        class FakeFFI:
+            NULL = None
+
+            def new(self, kind, data):
+                return bytes(data)
+
+            def cast(self, kind, data):
+                return data
+
+        class Vtbl:
+            def Initialize(self, ptr, mode, flags, duration, period, fmt, guid):
+                calls["fmt"], calls["flags"] = fmt, flags
+                return 0
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                raise AssertionError
+
+            deviceperiod = (0.01, 0.003)
+
+        vt = types.SimpleNamespace(lpVtbl=Vtbl())
+        mf = types.SimpleNamespace(
+            _AudioClient=Client, _ffi=FakeFFI(),
+            _ole32=types.SimpleNamespace(AUDCLNT_SHAREMODE_SHARED=0, AUDCLNT_SHAREMODE_EXCLUSIVE=1),
+            _com=types.SimpleNamespace(check_error=lambda hr: None))
+        pkg = types.ModuleType("soundcard")
+        pkg.mediafoundation = mf
+        saved = {k: sys.modules.get(k) for k in ("soundcard", "soundcard.mediafoundation")}
+        sys.modules["soundcard"], sys.modules["soundcard.mediafoundation"] = pkg, mf
+        try:
+            win_recorder._patch_soundcard()
+            client = Client.__new__(Client)
+            Client.__init__(client, [[vt]], 48000, 1, None, False)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        self.assertEqual(len(calls["fmt"]), 40)
+        self.assertEqual(calls["fmt"][:2], b"\xfe\xff")
+        self.assertEqual(client.samplerate, 48000)
+        self.assertFalse(calls["flags"] & 0x00020000)
