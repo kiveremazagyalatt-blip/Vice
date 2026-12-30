@@ -27,7 +27,7 @@ import webbrowser
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import __version__, winsys
+from . import __version__, win_frame, winsys
 
 log = logging.getLogger("vice.windows")
 
@@ -61,6 +61,12 @@ def prepare_process() -> None:
         original(self, *args, **kwargs)
 
     subprocess.Popen.__init__ = without_console  # type: ignore[method-assign]
+    # A notch above normal, so a game holding every core does not starve the
+    # hotkeys, the sound threads and the window.
+    try:
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x8000)
+    except Exception:
+        pass
 
 
 def setup_logging(debug: bool) -> Path:
@@ -437,6 +443,33 @@ class WindowApi:
     def set_tray_labels(self, open_label: str, quit_label: str) -> None:
         self._app.labels = (str(open_label), str(quit_label))
 
+    # ── the title bar ──
+
+    def win_minimize(self) -> None:
+        if self._app.window:
+            self._app.window.minimize()
+
+    def win_toggle_maximize(self) -> bool:
+        return self._app.frame.toggle_maximize() if self._app.frame.hwnd else False
+
+    def win_is_maximized(self) -> bool:
+        return self._app.frame.maximized
+
+    def win_close(self) -> None:
+        self._app.hide()  # the X keeps Vice recording in the tray, as before
+
+    def win_start_move(self) -> bool:
+        return self._app.start_move()
+
+    def win_begin_resize(self, edge: str) -> None:
+        self._app.begin_resize(str(edge))
+
+    def win_resize_step(self) -> None:
+        self._app.resize_step()
+
+
+MIN_SIZE = (900, 600)
+
 
 class WindowsApp:
     def __init__(self, daemon: WindowsDaemon, background: bool) -> None:
@@ -446,6 +479,55 @@ class WindowsApp:
         self.tray = None
         self.labels = ("Open Vice", "Quit")
         self._quitting = False
+        self.frame = win_frame.Frame()
+        self._resize: Optional[tuple] = None
+
+    # ── the frameless window ──
+
+    @staticmethod
+    def _cursor() -> tuple[int, int]:
+        from ctypes import wintypes
+        point = wintypes.POINT()
+        ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
+        return point.x, point.y
+
+    def _min_size(self) -> tuple[int, int]:
+        try:
+            scale = ctypes.windll.user32.GetDpiForWindow(self.frame.hwnd) / 96 or 1
+        except Exception:
+            scale = 1
+        return int(MIN_SIZE[0] * scale), int(MIN_SIZE[1] * scale)
+
+    def _on_ui(self, fn: Callable[[], None]) -> None:
+        """Run *fn* on the window's own thread. Releasing the mouse has to
+        happen there: the web view holds it for that thread."""
+        native = getattr(self.window, "native", None)
+        try:
+            import System  # pythonnet, which pywebview runs on
+            native.BeginInvoke(System.Action(fn))
+        except Exception:
+            fn()
+
+    def start_move(self) -> bool:
+        if not self.frame.hwnd:
+            return False
+
+        def go() -> None:
+            self.frame.unsnap_for_move(*self._cursor())
+            self.frame.start_move()
+        self._on_ui(go)
+        return True
+
+    def begin_resize(self, edge: str) -> None:
+        if self.frame.hwnd and not self.frame.maximized:
+            self._resize = (edge, self.frame.rect(), self._cursor())
+
+    def resize_step(self) -> None:
+        if not self._resize:
+            return
+        edge, start, (cx, cy) = self._resize
+        x, y = self._cursor()
+        self.frame.place(win_frame.resized(start, edge, x - cx, y - cy, *self._min_size()))
 
     def show(self) -> None:
         if self.window:
@@ -503,9 +585,18 @@ class WindowsApp:
         self._tray()
         threading.Thread(target=self._watch_show_event, daemon=True).start()
         self.window = webview.create_window(
-            "Vice", self.daemon.url() + "?native=1", js_api=WindowApi(self),
-            width=1280, height=820, min_size=(900, 600), hidden=self.background,
-            background_color="#0c0d10")
+            "Vice", self.daemon.url() + "?native=1&titlebar=1", js_api=WindowApi(self),
+            width=1280, height=820, min_size=MIN_SIZE, hidden=self.background,
+            background_color="#0c0d10", frameless=True, easy_drag=False)
+
+        def shown() -> None:
+            self.frame.hwnd = win_frame.window_handle(self.window)
+            if self.frame.hwnd:
+                self.frame.polish()
+            else:
+                log.warning("No window handle; the title bar cannot move the window")
+
+        self.window.events.shown += shown
 
         def closing() -> bool:
             if self._quitting:

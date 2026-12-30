@@ -185,6 +185,14 @@
     "emojiPlaceholder": "Optional",
     "colour": "Playlist colour"
   },
+  "titlebar": {
+    "recording": "Recording",
+    "notRecording": "Not recording",
+    "minimize": "Minimize",
+    "maximize": "Maximize",
+    "restore": "Restore down",
+    "close": "Close to the tray (keeps recording)"
+  },
   "frame": {
     "quitConfirm": "Quit Vice? Recording stops until you open it again.",
     "minimize": "Minimize",

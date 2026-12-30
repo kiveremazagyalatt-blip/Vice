@@ -20,6 +20,18 @@ export const IS_NATIVE: boolean = (() => {
 })();
 
 /**
+ * The Windows window has no frame from Windows and draws its own title bar.
+ * vice\windows_app.py passes titlebar=1 for it.
+ */
+export const HAS_TITLEBAR: boolean = (() => {
+  try {
+    return new URLSearchParams(location.search).get('titlebar') === '1';
+  } catch {
+    return false;
+  }
+})();
+
+/**
  * vice-app appends sw=1 when GPU compositing failed and the window relaunched
  * in software mode. This only covers the failure vice-app can see; the frame
  * probe catches the silent one.

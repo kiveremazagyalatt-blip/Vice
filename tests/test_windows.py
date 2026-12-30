@@ -220,3 +220,92 @@ class ShareTokenTests(unittest.TestCase):
                     if saved is not None:
                         os.fchmod = saved
             self.assertEqual(path.read_text(), '{"a": "b"}')
+
+
+class FrameTests(unittest.TestCase):
+    def test_resize_keeps_the_opposite_edge(self):
+        from vice.win_frame import resized
+        start = (100, 100, 1000, 700)
+        self.assertEqual(resized(start, "se", 50, 20, 900, 600), (100, 100, 1050, 720))
+        self.assertEqual(resized(start, "w", -30, 0, 900, 600), (70, 100, 1030, 700))
+        self.assertEqual(resized(start, "n", 0, 40, 900, 600), (100, 140, 1000, 660))
+        # never below the minimum, and the right edge stays put
+        x, y, w, h = resized(start, "nw", 500, 500, 900, 600)
+        self.assertEqual((w, h), (900, 600))
+        self.assertEqual((x + w, y + h), (1100, 800))
+
+
+class GpuPathTests(unittest.TestCase):
+    def _rc(self, resolution):
+        from vice.config import Config
+        rc = Config().recording
+        rc.resolution = resolution
+        rc.encoder = "auto"
+        return rc
+
+    def test_scaled_recording_stays_on_the_gpu(self):
+        from vice.win_recorder import plans_for, record_command
+        from pathlib import Path
+        rc = self._rc("1280x720")
+        plans = plans_for(rc, {"h264_nvenc", "libx264"}, filters={"scale_d3d11"})
+        self.assertEqual([p.label for p in plans][:3], [
+            "ddagrab + h264_nvenc (scaled on the GPU)", "ddagrab + h264_nvenc (full size)",
+            "ddagrab + h264_nvenc (via memory)"])
+        graph = record_command(plans[0], rc, 0, Path("."), 10, False, False)
+        graph = graph[graph.index("-filter_complex") + 1]
+        self.assertIn("scale_d3d11=width=1280:height=720:format=nv12", graph)
+        self.assertNotIn("hwdownload", graph)
+        full = record_command(plans[1], rc, 0, Path("."), 10, False, False)
+        full = full[full.index("-filter_complex") + 1]
+        self.assertNotIn("hwdownload", full)
+        self.assertNotIn("scale", full.replace("setpts", ""))
+
+    def test_without_the_gpu_scaler_full_size_comes_first(self):
+        from vice.win_recorder import plans_for
+        plans = plans_for(self._rc("1280x720"), {"h264_nvenc"}, filters=set())
+        self.assertEqual(plans[0].label, "ddagrab + h264_nvenc (full size)")
+
+    def test_native_size_needs_no_scaler(self):
+        from vice.win_recorder import plans_for
+        plans = plans_for(self._rc(""), {"h264_nvenc"}, filters={"scale_d3d11"})
+        self.assertEqual(plans[0].label, "ddagrab + h264_nvenc")
+
+
+class CushionTests(unittest.TestCase):
+    def test_late_blocks_are_not_replaced_by_silence(self):
+        """A device that hands over its sound in late bursts still ends up
+        with no gaps, because the clock writes behind real time."""
+        import time
+        import numpy as np
+        from vice import win_recorder as wr
+
+        class Bursty(wr.AudioSource):
+            def run(self):
+                block = np.full((wr.RATE // 10, 1), 0.5, dtype=np.float32)
+                while not self._stop.is_set():
+                    time.sleep(0.1)
+                    self.push(block)  # 100 ms at a time, late
+
+        class Sink:
+            def __init__(self):
+                self.data = bytearray()
+
+            def write(self, b):
+                self.data += b
+
+            def flush(self):
+                pass
+
+        src = Bursty(1)
+        src.start()
+        clock = wr.AudioClock(None, src)
+        clock.cushion = 0.25
+        sink = Sink()
+        clock.attach(sink)
+        clock.start()
+        time.sleep(1.6)
+        clock.stop()
+        src.stop()
+        mic = np.frombuffer(bytes(sink.data), dtype="<i2").reshape(-1, wr.CHANNELS)[:, 2]
+        self.assertGreater(len(mic), wr.RATE)
+        self.assertEqual(int((mic[wr.RATE // 20:] == 0).sum()), 0)

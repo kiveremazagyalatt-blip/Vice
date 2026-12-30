@@ -46,10 +46,36 @@ RATE = 48000
 CHANNELS = 3          # desktop left, desktop right, microphone
 SEGMENT_SECONDS = 1
 _TICK = 0.01
+# The clock writes this far behind real time. A device that delivers a block
+# late, because the game had every core busy for a moment, then still has
+# its sound in by the time it is written, instead of the gap being filled
+# with silence. The picture is unaffected: both are timed from the moment the
+# sound was captured, not from when it reached ffmpeg.
+_CUSHION = 0.25
 # How far a device may run ahead of the clock before its oldest sound is
 # dropped. Devices run on their own crystal, so they drift a little.
-_MAX_LAG = int(RATE * 0.25)
+_MAX_LAG = int(RATE * (_CUSHION + 0.35))
+_BLOCK = RATE // 50  # 20 ms per read from the device
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+ABOVE_NORMAL = 0x00008000 if sys.platform == "win32" else 0
+
+
+def boost_thread(task: str = "Pro Audio") -> None:
+    """Ask Windows to schedule this thread like an audio thread (MMCSS), so a
+    game holding every core does not starve it. Does nothing elsewhere."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        avrt = ctypes.WinDLL("avrt")
+        index = wintypes.DWORD(0)
+        avrt.AvSetMmThreadCharacteristicsW.restype = wintypes.HANDLE
+        handle = avrt.AvSetMmThreadCharacteristicsW(task, ctypes.byref(index))
+        if handle:
+            avrt.AvSetMmThreadPriority(handle, 1)  # AVRT_PRIORITY_HIGH
+    except Exception as exc:
+        log.debug("Could not raise the thread's priority: %s", exc)
 
 
 # ── sound ────────────────────────────────────────────────────────────────────
@@ -260,14 +286,15 @@ class DeviceSource(AudioSource):
 
     def run(self) -> None:
         sc = soundcard_module()
+        boost_thread()
         while not self._stop.is_set():
             try:
                 device, label = self._device(sc)
                 log.info("Recording %s from %s", "desktop sound" if self.loopback else "the microphone", label)
                 checked = time.monotonic()
-                with device.recorder(samplerate=RATE, channels=self.channels, blocksize=RATE // 100) as rec:
+                with device.recorder(samplerate=RATE, channels=self.channels, blocksize=_BLOCK * 2) as rec:
                     while not self._stop.is_set():
-                        self.push(rec.record(numframes=RATE // 100))
+                        self.push(rec.record(numframes=_BLOCK))
                         if time.monotonic() - checked > 2:
                             checked = time.monotonic()
                             if self._device(sc)[1] != label:
@@ -294,6 +321,9 @@ class AudioClock:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        # Test sources make their sound on time, so they need no cushion.
+        real = any(isinstance(s, DeviceSource) for s in (desktop, mic))
+        self.cushion = _CUSHION if real else 0.0
 
     def start(self) -> None:
         """Start the clock. The sources are started by their owner, because
@@ -322,9 +352,10 @@ class AudioClock:
 
     def _run(self) -> None:
         import numpy as np
+        boost_thread()
         written = 0
         while not self._stop.is_set():
-            due = int((time.monotonic() - self._origin) * RATE) - written
+            due = int((time.monotonic() - self._origin - self.cushion) * RATE) - written
             if due > 0:
                 frame = np.zeros((due, CHANNELS), dtype=np.float32)
                 if self.desktop:
@@ -371,15 +402,23 @@ def first_frame_clock(started_at: int) -> str:
 class Plan:
     """One way to record: where the picture comes from and what encodes it."""
 
-    def __init__(self, capture: str, encoder: str, download: bool = False) -> None:
+    def __init__(self, capture: str, encoder: str, download: bool = False,
+                 gpu_scale: bool = False, full_size: bool = False) -> None:
         self.capture, self.encoder = capture, encoder
         # Hand the encoder ordinary frames instead of the GPU's own. Slower,
         # but it works where a driver cannot share the captured texture.
         self.download = download
+        # Resize on the GPU (scale_d3d11), so the picture never leaves it.
+        self.gpu_scale = gpu_scale
+        # Record at the screen's own size rather than copy every frame off
+        # the GPU to resize it, when resizing on the GPU is not possible.
+        self.full_size = full_size
 
     @property
     def label(self) -> str:
-        return f"{self.capture} + {self.encoder}" + (" (via memory)" if self.download else "")
+        extra = (" (via memory)" if self.download else " (scaled on the GPU)" if self.gpu_scale
+                 else " (full size)" if self.full_size else "")
+        return f"{self.capture} + {self.encoder}{extra}"
 
     @property
     def on_gpu(self) -> bool:
@@ -389,8 +428,28 @@ class Plan:
         return f"Plan({self.label})"
 
 
-def plans_for(rc, encoders: set[str], test_source: str = "") -> list[Plan]:
-    """Every way worth trying, best first."""
+def available_filters() -> set[str]:
+    try:
+        out = subprocess.run([ffmpeg_path(), "-hide_banner", "-filters"], capture_output=True,
+                             text=True, timeout=10, creationflags=NO_WINDOW).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    names = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and len(parts[0]) <= 3 and not parts[0].startswith("="):
+            names.add(parts[1])
+    return names
+
+
+def plans_for(rc, encoders: set[str], test_source: str = "",
+              filters: Optional[set[str]] = None) -> list[Plan]:
+    """Every way worth trying, best first.
+
+    The picture stays on the GPU wherever it can: copying every frame of a
+    1080p desktop back to system memory, sixty times a second, stalls the
+    GPU the game is drawing on and costs both of them frames.
+    """
     if test_source:
         return [Plan("test", "libx264")]
     wanted = (rc.encoder or "auto").strip()
@@ -399,11 +458,17 @@ def plans_for(rc, encoders: set[str], test_source: str = "") -> list[Plan]:
         order = [wanted] + [e for e in order if e != wanted]
     gpu = [e for e in order if e in encoders and not e.startswith("lib")]
     cpu = "libx265" if wanted == "libx265" and "libx265" in encoders else "libx264"
+    sized = _size(rc) is not None
+    can_scale = "scale_d3d11" in (filters or set())
     plans = []
     for e in gpu:
-        plans.append(Plan("ddagrab", e))
-        if e != "h264_qsv":  # QSV is given ordinary frames anyway
-            plans.append(Plan("ddagrab", e, download=True))
+        if e == "h264_qsv":  # QSV is given ordinary frames anyway
+            plans.append(Plan("ddagrab", e))
+            continue
+        if sized and can_scale:
+            plans.append(Plan("ddagrab", e, gpu_scale=True))
+        plans.append(Plan("ddagrab", e, full_size=sized))
+        plans.append(Plan("ddagrab", e, download=True))
     plans += [Plan("ddagrab", cpu), Plan("gdigrab", cpu)]
     return plans
 
@@ -448,11 +513,19 @@ def record_command(plan: Plan, rc, started_at: int, segment_dir: Path, wrap: int
     # The picture: onto the shared clock, then whatever the encoder wants.
     chain = [first_frame_clock(started_at)]
     on_d3d = plan.capture == "ddagrab"
-    if on_d3d and (size or plan.download or plan.encoder in ("h264_qsv", "libx264", "libx265")):
+    if plan.full_size or plan.gpu_scale:
+        size = None if plan.full_size else size
+    if on_d3d and plan.gpu_scale and size:
+        # Resized and converted to the encoder's own format on the GPU.
+        chain.append(f"scale_d3d11=width={size[0]}:height={size[1]}:format=nv12")
+        size = None
+    elif on_d3d and (size or plan.download or plan.encoder in ("h264_qsv", "libx264", "libx265")):
         chain += ["hwdownload", "format=bgra"]
         on_d3d = False
     if size:
-        chain.append(f"scale={size[0]}:{size[1]}:flags=bicubic")
+        # Only reached on the CPU paths. Bilinear is plenty for a clip and
+        # several times cheaper than bicubic at 60 fps.
+        chain.append(f"scale={size[0]}:{size[1]}:flags=fast_bilinear")
     if not on_d3d:
         chain.append("format=nv12" if plan.on_gpu else "format=yuv420p")
     graph = [f"[0:v]{','.join(chain)}[v]"]
@@ -561,6 +634,7 @@ class WindowsRecorder(Recorder):
         self._proc: Optional[subprocess.Popen] = None
         self._clock: Optional[AudioClock] = None
         self._sources: tuple = (None, None)
+        self._filters: Optional[set[str]] = None
         self._log: deque[str] = deque(maxlen=40)
         self._watchdog: Optional[asyncio.Task] = None
         self._stopping = False
@@ -616,7 +690,9 @@ class WindowsRecorder(Recorder):
             self._sources = (None, None)
 
         encoders = available_encoders()
-        plans = plans_for(self.cfg.recording, encoders, self.test_source)
+        if self._filters is None:
+            self._filters = available_filters()
+        plans = plans_for(self.cfg.recording, encoders, self.test_source, self._filters)
         if self.plan and any(p.label == self.plan.label for p in plans):
             # The one that worked last time goes first, so a restart after a
             # settings change does not try the failing ones again.
@@ -658,7 +734,10 @@ class WindowsRecorder(Recorder):
         proc = subprocess.Popen(cmd, cwd=self.buffer_dir,
                                 stdin=subprocess.PIPE if self._clock else subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                creationflags=NO_WINDOW)
+                                # A notch above normal: the game in front gets
+                                # a boost from Windows, and without this the
+                                # recorder is what loses when the CPU is full.
+                                creationflags=NO_WINDOW | ABOVE_NORMAL)
         threading.Thread(target=self._drain, args=(proc,), daemon=True).start()
         if self._clock:
             self._clock.attach(proc.stdin)
