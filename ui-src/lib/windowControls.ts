@@ -15,21 +15,15 @@ interface WindowApi {
 }
 
 function api(): WindowApi | null {
-  return (
-    (window as unknown as { pywebview?: { api?: WindowApi } }).pywebview?.api ??
-    null
-  );
+  return (window as unknown as {pywebview?: {api?: WindowApi}}).pywebview?.api ?? null;
 }
 
 export const windowControls = {
   minimize: () => void api()?.win_minimize?.(),
   close: () => void api()?.win_close?.(),
-  toggleMaximize: async (): Promise<boolean | null> =>
-    (await api()?.win_toggle_maximize?.()) ?? null,
-  isMaximized: async (): Promise<boolean> =>
-    Boolean(await api()?.win_is_maximized?.()),
+  toggleMaximize: async (): Promise<boolean | null> => (await api()?.win_toggle_maximize?.()) ?? null,
+  isMaximized: async (): Promise<boolean> => Boolean(await api()?.win_is_maximized?.()),
   startMove: () => void api()?.win_start_move?.(),
-  beginResize: (edge: string) =>
-    api()?.win_begin_resize?.(edge) ?? Promise.resolve(),
+  beginResize: (edge: string) => api()?.win_begin_resize?.(edge) ?? Promise.resolve(),
   resizeStep: () => api()?.win_resize_step?.() ?? Promise.resolve(),
 };
